@@ -1,0 +1,20 @@
+# Secrets: API keys live only in .env on this machine
+.env
+.env.*
+!.env.example
+
+# Local runtime data: live database, models, reports, logs, request audit
+var/
+
+# Environment and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.DS_Store
+.claude/
+
+# SQLite side files
+*.sqlite3-shm
+*.sqlite3-wal

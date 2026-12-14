@@ -1,0 +1,156 @@
+"""Scheduler: computes the overnight job plan for the next session and runs due jobs.
+
+Plan for the session S that follows `now` (weekends/holidays included):
+  post_close_ingest  prior session close + post_close_delay (ingest completed bars, train/check model)
+  refresh            every refresh_interval minutes until the build (forex, premarket, earnings, news)
+  build_premarket    at the data cutoff (publish - 5 min)
+  publish_premarket  exactly publish_minutes_before_open before S's scheduled open (08:30 ET normally)
+  post_open          optional, open + N minutes
+  retrain            weekly, while the market is closed (default Saturday 9:00 ET onward, through Sunday)
+Jobs are idempotent (jobs table) and publication is unique per (session, kind).
+"""
+from __future__ import annotations
+
+import logging
+import time as _time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from typing import Callable, List, Optional
+
+from .calendar import ET, UTC, next_session_after, prev_trading_day, session
+from .config import Settings
+from .db import DuplicatePublication, JobAlreadyRunning
+from .features import cutoff_for
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class PlannedJob:
+    name: str
+    session_date: date
+    at: datetime
+
+
+def plan(now: datetime, cfg: Settings) -> List[PlannedJob]:
+    s = next_session_after(now)
+    prev = session(prev_trading_day(s.day))
+    sc = cfg.schedule
+    jobs = [PlannedJob("post_close_ingest", s.day, prev.close_utc + timedelta(minutes=sc.post_close_delay_minutes))]
+    t = jobs[0].at + timedelta(minutes=sc.refresh_interval_minutes)
+    cut = cutoff_for(s.day, sc.publish_minutes_before_open)
+    while t < cut:
+        jobs.append(PlannedJob("refresh", s.day, t))
+        t += timedelta(minutes=sc.refresh_interval_minutes)
+    jobs.append(PlannedJob("publish_premarket", s.day, s.publish_time(sc.publish_minutes_before_open).astimezone(UTC)))
+    if sc.post_open_update:
+        jobs.append(PlannedJob("post_open", s.day, s.open_utc + timedelta(minutes=sc.post_open_update_minutes_after_open)))
+    return jobs
+
+
+class Runner:
+    def __init__(self, pipeline, cfg: Settings, clock: Callable[[], datetime], sleep: Callable[[float], None] = _time.sleep):
+        self.p, self.cfg, self.clock, self.sleep = pipeline, cfg, clock, sleep
+
+    def run_once(self) -> Optional[str]:
+        """Run whatever is due now for the upcoming (or current-day) session; return the action taken."""
+        now = self.clock()
+        # If today is a session and we are between publish time and the post-open slot, handle today.
+        today = now.astimezone(ET).date()
+        candidates = []
+        try:
+            s_today = session(today)
+            candidates.append(s_today)
+        except ValueError:
+            pass
+        for s in candidates:
+            pub_at = s.publish_time(self.cfg.schedule.publish_minutes_before_open)
+            if pub_at <= now < s.close_utc:
+                if not self.p.db.publication(str(s.day), "premarket"):
+                    # Late start: publish immediately, clearly timestamped by created_at (never back-dated content).
+                    return self._publish(s.day, now)
+                po = s.open_utc + timedelta(minutes=self.cfg.schedule.post_open_update_minutes_after_open)
+                if self.cfg.schedule.post_open_update and now >= po and not self.p.db.publication(str(s.day), "post_open"):
+                    try:
+                        self.p.post_open(s.day, now)
+                        return "post_open"
+                    except DuplicatePublication:
+                        return None
+                return None
+        if self.retrain_due(now):
+            nxt = next_session_after(now).day
+            try:
+                self.p.retrain(nxt, now)
+                return "retrain"
+            except JobAlreadyRunning:
+                pass
+            except Exception:
+                log.exception("weekly retrain failed; keeping the previous model")
+                return "retrain_failed"
+        for j in plan(now, self.cfg):
+            if j.at > now:
+                continue
+            if j.name in ("post_close_ingest", "refresh"):
+                try:
+                    self.p.post_close_ingest(j.session_date, now)
+                except JobAlreadyRunning:
+                    pass
+        return None
+
+    def retrain_due(self, now: datetime) -> bool:
+        """True on the retrain weekend window when no model is validated through the last completed session."""
+        sc = self.cfg.schedule
+        if not sc.retrain_enabled:
+            return False
+        et = now.astimezone(ET)
+        wd = et.weekday()
+        if wd < 5 or wd < sc.retrain_weekday or (wd == sc.retrain_weekday and et.hour < sc.retrain_hour_et):
+            return False
+        nxt = next_session_after(now).day
+        if cutoff_for(nxt, sc.publish_minutes_before_open) - now < timedelta(hours=sc.retrain_min_hours_before_cutoff):
+            return False
+        row = self.p.db.job_status("retrain", str(nxt))
+        if row is not None:
+            if row["status"] == "done" or (row["status"] == "failed" and row["attempt"] >= 3):
+                return False            # done, or gave up after 3 attempts (previous model stays in use)
+            if row["status"] == "failed" and row["finished_at"] and \
+                    now - datetime.fromisoformat(row["finished_at"]) < timedelta(hours=1):
+                return False            # back off an hour between attempts
+        m = self.p.store.latest_before(nxt)
+        if m is None:
+            return True
+        vend = m.metrics.get("val_end", str(m.train_end))
+        return str(vend) < str(prev_trading_day(nxt))
+
+    def _publish(self, d: date, now: datetime) -> str:
+        try:
+            self.p.premarket(d, now)
+            return "publish_premarket"
+        except (DuplicatePublication, JobAlreadyRunning):
+            return "skip_duplicate"
+
+    def wait_and_publish(self, d: date) -> str:
+        """Build at the cutoff, then sleep until exactly the publication minute and publish."""
+        s = session(d)
+        pub_at = s.publish_time(self.cfg.schedule.publish_minutes_before_open)
+        report = self.p.premarket(d, self.clock(), publish=False)
+        while (delta := (pub_at - self.clock()).total_seconds()) > 0:
+            self.sleep(min(delta, 30))
+        self.p.publish(report)
+        return "published"
+
+    def forever(self, poll_seconds: int = 30) -> None:  # pragma: no cover - long-running loop
+        while True:
+            now = self.clock()
+            s = next_session_after(now)
+            cut = cutoff_for(s.day, self.cfg.schedule.publish_minutes_before_open)
+            pub = s.publish_time(self.cfg.schedule.publish_minutes_before_open)
+            try:
+                if cut <= now < pub and not self.p.db.publication(str(s.day), "premarket"):
+                    log.info("building premarket report for %s", s.day)
+                    self.wait_and_publish(s.day)
+                else:
+                    self.run_once()
+            except Exception:
+                log.exception("scheduler iteration failed; will retry")
+            self.sleep(poll_seconds)

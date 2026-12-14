@@ -1,0 +1,81 @@
+"""Read-only FastAPI service. Only GET routes exist; there is no trading or order endpoint."""
+from __future__ import annotations
+
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+
+from .config import Settings, load_settings
+from .db import Database
+from .report import sort_rows, to_csv, to_html
+
+SORTS = ("volatility", "confidence", "setup_quality")
+
+
+def create_app(cfg: Optional[Settings] = None, db: Optional[Database] = None) -> FastAPI:
+    cfg = cfg or load_settings()
+    db = db or Database(cfg.db_path)
+    app = FastAPI(title="Intraday options research (read-only)", version="0.1.0",
+                  description="Research reports only. This service cannot submit, modify or cancel orders.")
+
+    def _get(session_date: Optional[str], kind: str):
+        r = db.published_report(session_date, kind)
+        if r is None:
+            raise HTTPException(404, f"no published {kind} report" + (f" for {session_date}" if session_date else ""))
+        return r
+
+    def _filter(r, sort: str, signal: Optional[str], index: Optional[str], large_cap: Optional[bool]):
+        rows = r["rows"]
+        if signal:
+            rows = [x for x in rows if x["signal"] == signal.upper().replace("_", " ")]
+        if index:
+            rows = [x for x in rows if index.upper() in x.get("index_tags", [])]
+        if large_cap is not None:
+            rows = [x for x in rows if bool(x.get("large_cap")) == large_cap]
+        return {**r, "rows": sort_rows(rows, sort)}
+
+    @app.get("/health")
+    def health():
+        pubs = db.list_publications(1)
+        return {"ok": True, "research_only": True, "latest_publication": pubs[0] if pubs else None}
+
+    @app.get("/reports")
+    def reports(limit: int = 30):
+        return db.list_publications(limit)
+
+    @app.get("/reports/latest")
+    def latest(kind: str = "premarket", sort: str = Query("volatility", enum=list(SORTS)), signal: Optional[str] = None,
+               index: Optional[str] = None, large_cap: Optional[bool] = None):
+        return _filter(_get(None, kind), sort, signal, index, large_cap)
+
+    @app.get("/reports/{session_date}")
+    def by_date(session_date: str, kind: str = "premarket", sort: str = Query("volatility", enum=list(SORTS)),
+                signal: Optional[str] = None, index: Optional[str] = None, large_cap: Optional[bool] = None):
+        return _filter(_get(session_date, kind), sort, signal, index, large_cap)
+
+    @app.get("/reports/{session_date}/export.csv", response_class=PlainTextResponse)
+    def export_csv(session_date: str, kind: str = "premarket", sort: str = "volatility"):
+        r = _get(session_date, kind)
+        return PlainTextResponse(to_csv({**r, "rows": sort_rows(r["rows"], sort)}), media_type="text/csv",
+                                 headers={"Content-Disposition": f'attachment; filename="{session_date}-{kind}.csv"'})
+
+    @app.get("/reports/{session_date}/export.json")
+    def export_json(session_date: str, kind: str = "premarket"):
+        return JSONResponse(_get(session_date, kind), headers={"Content-Disposition": f'attachment; filename="{session_date}-{kind}.json"'})
+
+    @app.get("/", response_class=HTMLResponse)
+    def watchlist(session_date: Optional[str] = None, kind: str = "premarket", sort: str = "volatility"):
+        r = db.published_report(session_date, kind)
+        if r is None:
+            return HTMLResponse("<p>No published report yet.</p>", status_code=404)
+        return HTMLResponse(to_html(r, sort if sort in SORTS else "volatility"))
+
+    return app
+
+
+app = None
+
+
+def get_app() -> FastAPI:  # uvicorn factory: `uvicorn ior.api:get_app --factory`
+    return create_app()

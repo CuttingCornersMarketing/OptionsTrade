@@ -1,0 +1,242 @@
+"""Command line entry point: `ior <command>`."""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+from .calendar import CT, ET, UTC, fmt_et_ct, next_session_after
+from .config import load_settings
+from .db import Database
+from .safety import SECRET_ENV_NAMES, install_log_redaction
+
+
+def _load_dotenv(path: str = ".env") -> None:
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+
+
+def _dt(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    d = datetime.fromisoformat(s)
+    return d if d.tzinfo else d.replace(tzinfo=ET)
+
+
+STUDY_SYMBOLS = ["SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD", "AVGO", "NFLX", "JPM",
+                 "XOM", "UNH", "COST", "BA", "MU", "COIN", "PLTR", "SMCI", "CRM", "ORCL", "INTC", "UBER"]
+
+
+def _opening_range_study(cfg, args) -> int:
+    import pandas as pd
+    from datetime import timedelta
+    from .calendar import session, trading_days
+    from .data import make_sources
+    from .opening_range import render_markdown, study, summarize
+    md, _ = make_sources(cfg)
+    syms = args.symbols.split(",") if args.symbols else STUDY_SYMBOLS
+    sess = [session(d) for d in trading_days(date.fromisoformat(args.start), date.fromisoformat(args.end))]
+    cache: dict = {}
+    live = hasattr(md, "intraday_bars_range")
+
+    def get_bars(symbols, s):
+        if not live:
+            return md.intraday_bars(symbols, s.day, s.open_utc, s.close_utc).data
+        key = (s.day.year, s.day.month)
+        if key not in cache:
+            cache.clear()
+            month = [x for x in sess if (x.day.year, x.day.month) == key]
+            print(f"fetching 5-min bars {key[0]}-{key[1]:02d} ({len(symbols)} symbols)", flush=True)
+            b = md.intraday_bars_range(symbols, month[0].open_utc - timedelta(minutes=5), month[-1].close_utc)
+            b["day"] = b["ts"].dt.tz_convert(ET).dt.date
+            cache[key] = {d: g.drop(columns="day") for d, g in b.groupby("day")}
+        return cache[key].get(s.day, pd.DataFrame())
+
+    tr = study(get_bars, syms, sess, cfg.opening_range, cfg.options.exit_minutes_before_close)
+    summ = summarize(tr)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tr.to_csv(out / "readings.csv", index=False)
+    (out / "summary.json").write_text(json.dumps(summ, indent=2, default=str))
+    feed = getattr(md, "stock_feed", None)
+    caveats = [f"Data mode: {cfg.data_mode}" + (f", stock feed: {feed}" if feed else "") + ". 5-minute bars stamped at bar end.",
+               "Direction on the underlying only: no option prices. Stops/targets checked on 5-minute bars: if one bar "
+               "touches both, the stop is assumed first; a gap through the stop fills at the bar's open.",
+               f"Cost: {cfg.opening_range.cost_bps} bps round trip on the underlying.",
+               "breakout_close and fade_break are mirror images on the same entries (one's gain is the other's loss before costs).",
+               "Fixed symbol list chosen today: survivorship and selection bias are possible."]
+    if cfg.data_mode == "fixtures":
+        caveats.insert(0, "SYNTHETIC fixture data: checks the mechanics only, says nothing about real markets.")
+    (out / "summary.md").write_text(render_markdown(summ, f"Opening-range study {args.start} to {args.end}", caveats))
+    print((out / "summary.md").read_text())
+    return 0
+
+
+def main(argv=None) -> int:
+    _load_dotenv()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    install_log_redaction(SECRET_ENV_NAMES)
+    ap = argparse.ArgumentParser(prog="ior", description="Overnight intraday options research (research only; no trading)")
+    ap.add_argument("--config", default=None)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("migrate")
+    sp = sub.add_parser("plan", help="show the job schedule for the next session")
+    sp.add_argument("--now")
+    for name in ("train", "premarket", "post-open"):
+        p = sub.add_parser(name)
+        p.add_argument("--session-date")
+        p.add_argument("--now", help="ISO time (ET if no offset); defaults to the real clock")
+    d = sub.add_parser("demo", help="offline end-to-end demo on synthetic fixtures")
+    d.add_argument("--session-date", default=None)
+    d.add_argument("--out", default="./sample")
+    s = sub.add_parser("serve")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--db", default=None, help="SQLite database to read reports from (default: IOR_DB_PATH)")
+    sub.add_parser("scheduler", help="run the overnight scheduler loop")
+    b = sub.add_parser("backtest")
+    b.add_argument("--start")
+    b.add_argument("--end")
+    b.add_argument("--warmup-start")
+    b.add_argument("--out", default="./var/backtest")
+    b.add_argument("--no-ablations", action="store_true")
+    b.add_argument("--quotes", choices=["source", "imported"], default="source",
+                   help="option quotes for P&L: the data source's own historical quotes, or the imported quote table")
+    cs = sub.add_parser("compare-structures", help="re-run options sim from a prediction log for each structure set")
+    cs.add_argument("predictions")
+    cs.add_argument("--out", default="./var/structures")
+    cs.add_argument("--quotes", choices=["source", "imported"], default="source")
+    ors = sub.add_parser("opening-range-study", help="breakout vs fade of the opening range on intraday bars (direction only)")
+    ors.add_argument("--start", required=True)
+    ors.add_argument("--end", required=True)
+    ors.add_argument("--symbols", default=None, help="comma list; default: SPY,QQQ + a fixed liquid large-cap list")
+    ors.add_argument("--out", default="./var/opening_range_study")
+    im = sub.add_parser("import-option-quotes")
+    im.add_argument("path")
+    im.add_argument("--source", required=True)
+    args = ap.parse_args(argv)
+
+    cfg = load_settings(args.config)
+    if args.cmd == "migrate":
+        db = Database(cfg.db_path)
+        print("migrations applied; tables ready at", cfg.db_path)
+        return 0
+    if args.cmd == "plan":
+        from .scheduler import plan
+        now = _dt(args.now) or datetime.now(tz=UTC)
+        for j in plan(now, cfg):
+            print(f"{j.name:20s} session {j.session_date}  {fmt_et_ct(j.at)}")
+        return 0
+    if args.cmd == "import-option-quotes":
+        from .data.imported_quotes import import_file
+        n = import_file(Database(cfg.db_path), args.path, args.source)
+        print(f"imported {n} quotes")
+        return 0
+    if args.cmd == "serve":
+        import uvicorn
+        from .api import create_app
+        if args.db:
+            cfg.db_path = args.db
+        uvicorn.run(create_app(cfg), host=args.host, port=args.port)
+        return 0
+
+    from .data import make_sources
+    from .pipeline import Pipeline, train_model
+
+    if args.cmd == "demo":
+        cfg.data_mode = "fixtures"
+        return _demo(cfg, args)
+    md, fx = make_sources(cfg)
+    db = Database(cfg.db_path)
+    pipe = Pipeline(cfg, db, md, fx)
+    if args.cmd == "scheduler":
+        from .scheduler import Runner
+        Runner(pipe, cfg, clock=lambda: datetime.now(tz=UTC)).forever()
+        return 0
+    if args.cmd == "opening-range-study":
+        return _opening_range_study(cfg, args)
+    if args.cmd == "compare-structures":
+        from .backtest.engine import compare_structures
+        q = md
+        if args.quotes == "imported":
+            from .data.imported_quotes import ImportedQuotes
+            q = ImportedQuotes(db)
+        compare_structures(args.predictions, q, cfg, args.out)
+        print((Path(args.out) / "structures.md").read_text())
+        return 0
+    if args.cmd == "backtest":
+        from .backtest.engine import run
+        for k in ("start", "end", "warmup_start"):
+            if getattr(args, k):
+                setattr(cfg.backtest, k, getattr(args, k))
+        quotes = None
+        if args.quotes == "imported":
+            from .data.imported_quotes import ImportedQuotes
+            quotes = ImportedQuotes(db)
+        elif cfg.data_mode == "live":
+            print("note: Alpaca serves no historical option bid/ask; options P&L needs --quotes imported", file=sys.stderr)
+        s = run(md, fx, cfg, args.out, quotes=quotes, ablations=not args.no_ablations)
+        print((Path(args.out) / "summary.md").read_text())
+        return 0
+    now = _dt(args.now) or datetime.now(tz=UTC)
+    sd = date.fromisoformat(args.session_date) if args.session_date else next_session_after(now).day
+    if args.cmd == "train":
+        m = train_model(md, fx, cfg, sd, pipe.store)
+        print(m.version, json.dumps({k: v for k, v in m.metrics.items() if k != "candidates"}, default=str))
+    elif args.cmd == "premarket":
+        r = pipe.premarket(sd, now)
+        print(f"published {r['report_id']} status={r['status']} -> {cfg.report_dir}/{sd}/")
+    elif args.cmd == "post-open":
+        r = pipe.post_open(sd, now)
+        print(f"published {r['report_id']} -> {cfg.report_dir}/{sd}/")
+    return 0
+
+
+def _demo(cfg, args) -> int:
+    """Offline demo: fixtures, temporary DB, premarket at 08:26 ET, post-open at 09:50 ET, sample files."""
+    from datetime import timedelta
+
+    from .calendar import session
+    from .data import make_sources
+    from .pipeline import Pipeline
+    from .report import to_csv, to_html, to_json
+    from .safety import AUDIT_LOG
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    cfg.db_path = str(out / "demo.sqlite3")
+    cfg.report_dir = str(out / "reports")
+    if Path(cfg.db_path).exists():
+        Path(cfg.db_path).unlink()
+    md, fx = make_sources(cfg)
+    db = Database(cfg.db_path)
+    pipe = Pipeline(cfg, db, md, fx, model_dir=str(out / "models"))
+    sd = date.fromisoformat(args.session_date) if args.session_date else next_session_after(datetime.now(tz=UTC)).day
+    s = session(sd)
+    pre_now = s.publish_time(60) - timedelta(minutes=4)
+    print(f"Session {sd}: open {fmt_et_ct(s.open_et)}; publishing at {fmt_et_ct(s.publish_time(60))}")
+    rep = pipe.premarket(sd, pre_now)
+    post = pipe.post_open(sd, s.open_utc + timedelta(minutes=20))
+    (out / "sample_report_premarket.json").write_text(to_json(rep))
+    (out / "sample_report_premarket.csv").write_text(to_csv(rep))
+    (out / "sample_report_premarket.html").write_text(to_html(rep))
+    (out / "sample_report_post_open.csv").write_text(to_csv(post))
+    print(f"premarket: {rep['status']}, {len(rep['rows'])} rows, {rep['headline']['counts']}")
+    print(f"post-open: {post['headline']['counts']}")
+    print(f"HTTP requests made: {len(AUDIT_LOG)} (fixtures make none); trading capability: none")
+    print(f"files in {out}/")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

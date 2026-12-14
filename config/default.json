@@ -1,0 +1,162 @@
+{
+  "data_mode": "fixtures",
+  "db_path": "./var/ior.sqlite3",
+  "report_dir": "./var/reports",
+  "model_kind": "auto",
+  "fx_pairs": [
+    "EUR/USD",
+    "USD/JPY",
+    "GBP/USD",
+    "USD/CAD"
+  ],
+  "universe": {
+    "min_history_sessions": 60,
+    "min_price": 5.0,
+    "min_avg_dollar_volume": 20000000.0,
+    "min_option_open_interest": 1000,
+    "max_option_spread_pct": 0.15,
+    "top_n": 50,
+    "candidate_pool": 150,
+    "score_components": {
+      "rv20": 0.5,
+      "atr14_pct": 0.5
+    },
+    "large_cap_min_market_cap": 10000000000.0
+  },
+  "labels": {
+    "bar_minutes": 5,
+    "min_abs_return": 0.006,
+    "min_vwap_side_fraction": 0.65
+  },
+  "signals": {
+    "min_prob": 0.45,
+    "min_margin": 0.1,
+    "threshold_grid": [
+      0.4,
+      0.45,
+      0.5,
+      0.55,
+      0.6
+    ],
+    "margin_grid": [
+      0.05,
+      0.1,
+      0.15,
+      0.2
+    ],
+    "min_validation_coverage": 0.03
+  },
+  "strategies": {
+    "ict": {
+      "enabled": true,
+      "params": {
+        "lookback": 10,
+        "displacement_atr": 1.2
+      }
+    },
+    "order_flow": {
+      "enabled": false,
+      "params": {}
+    },
+    "fvg": {
+      "enabled": true,
+      "params": {
+        "max_age": 20
+      }
+    },
+    "ifvg": {
+      "enabled": true,
+      "params": {
+        "max_age": 20
+      }
+    },
+    "ema_stack": {
+      "enabled": true,
+      "params": {
+        "fast": 8,
+        "medium": 21,
+        "slow": 55
+      }
+    },
+    "tema": {
+      "enabled": true,
+      "params": {
+        "period": 20
+      }
+    },
+    "fractals": {
+      "enabled": true,
+      "params": {}
+    },
+    "timeframe": "1D"
+  },
+  "options": {
+    "min_dte": 1,
+    "max_dte": 14,
+    "long_delta_target": 0.5,
+    "short_delta_target": 0.25,
+    "bear_call_spread_enabled": false,
+    "bull_put_spread_enabled": false,
+    "credit_short_delta": 0.3,
+    "credit_long_delta": 0.15,
+    "allowed_structures": null,
+    "iv_tiebreak_enabled": true,
+    "iv_rich_ratio": 1.25,
+    "iv_cheap_ratio": 0.8,
+    "iv_tiebreak_band": 0.25,
+    "max_spread_pct": 0.1,
+    "min_volume": 50,
+    "min_open_interest": 250,
+    "max_quote_age_seconds": 120,
+    "commission_per_contract": 0.65,
+    "slippage_per_contract": 0.01,
+    "entry_minutes_after_open": 15,
+    "exit_minutes_before_close": 15,
+    "iv_shock_points": {
+      "adverse": -0.03,
+      "modest": -0.01,
+      "favorable": 0.0
+    }
+  },
+  "schedule": {
+    "timezone": "America/New_York",
+    "display_timezone_2": "America/Chicago",
+    "publish_minutes_before_open": 60,
+    "post_close_delay_minutes": 30,
+    "refresh_interval_minutes": 120,
+    "post_open_update": true,
+    "post_open_update_minutes_after_open": 20,
+    "premarket_freshness_minutes": 30,
+    "retrain_enabled": true,
+    "retrain_weekday": 5,
+    "retrain_hour_et": 9,
+    "retrain_min_hours_before_cutoff": 8,
+    "stale_model_warn_days": 14
+  },
+  "backtest": {
+    "start": "2016-01-01",
+    "end": "2025-12-31",
+    "warmup_start": "2013-01-01",
+    "train_sessions": 756,
+    "validation_sessions": 126,
+    "test_sessions": 63,
+    "embargo_sessions": 1,
+    "capital": 100000.0,
+    "risk_per_trade_pct": 0.01,
+    "max_positions": 5,
+    "max_quote_age_seconds": 300,
+    "compound": false,
+    "max_contracts_per_trade": 20,
+    "max_volume_fraction": 0.05
+  },
+  "opening_range": {
+    "enabled": true,
+    "minutes": 10,
+    "mode": "report_only",
+    "veto_on_conflict": false,
+    "fvg_window_bars": 3,
+    "latest_entry_minutes_after_open": 90,
+    "cost_bps": 2.0
+  },
+  "notify_channel": "stdout"
+}
