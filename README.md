@@ -6,7 +6,7 @@ Every row explains its signal. You review the report and enter any trades yourse
 
 **Research only.** There is no order submission, modification, cancellation or execution code. The only HTTP client
 (`src/ior/safety.py`) issues GET requests to market-data hosts; it refuses broker hosts, any `orders`, `positions`
-or `account` path, and every non-GET request except a POST to the notification webhook you configure. Tests enforce
+or `account` path, and every non-GET request except a POST to the notification webhook or ntfy server you configure. Tests enforce
 this (`tests/test_jobs_outages_safety.py`).
 
 ## Quick start (offline, no API keys)
@@ -147,6 +147,20 @@ is more than 14 days old (`schedule.stale_model_warn_days`). Run one by hand wit
 (session, kind); a late start publishes immediately with the real time and `late_publication: true`; if critical
 data is missing the report is marked **INCOMPLETE** with no rows — yesterday's picks are never carried forward.
 Provider calls are rate-limited with retry/backoff and `Retry-After`; failures become `unavailable` statuses.
+
+## Phone notifications (ntfy)
+
+Each published report can be pushed to your phone with [ntfy](https://ntfy.sh):
+
+1. Install the ntfy app (iOS or Android) and subscribe to a long, random topic name. Anyone who knows the
+   topic can read its messages, so treat the name like a password.
+2. In `.env` set `IOR_NOTIFY_CHANNEL=ntfy` and `IOR_NTFY_TOPIC_URL=https://ntfy.sh/<your-topic>`.
+   Optionally set `IOR_NTFY_CLICK_URL` to a viewer URL you can reach from your phone.
+3. Send a test with `ior notify-test`, then restart the scheduler so it picks up the new `.env`.
+
+The push lists each CALL/PUT with its option candidate, or the names closest to a signal when there are none,
+plus warnings. Only the report summary is sent (no keys or account data); the topic URL is redacted from logs.
+A failed push is logged and never blocks publication.
 
 ## Backtest
 

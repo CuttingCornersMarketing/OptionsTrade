@@ -3,7 +3,7 @@
 * The only HTTP client in the codebase is ReadOnlyHttp. It issues GET requests to data hosts only.
 * Brokerage / trading hosts are blocked outright, and order/position/account paths are refused on
   any host. The single exception to GET-only is posting a notification to the URL the operator
-  configured in IOR_NOTIFY_WEBHOOK_URL.
+  configured (IOR_NOTIFY_WEBHOOK_URL, or the ntfy server in IOR_NTFY_TOPIC_URL).
 * Every request attempt is appended to an in-process audit log that tests inspect.
 * Secrets are redacted from log output.
 """
@@ -187,4 +187,5 @@ def install_log_redaction(secret_env_names: List[str]) -> None:
         h.addFilter(RedactingFilter(vals))
 
 
-SECRET_ENV_NAMES = ["ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY", "TWELVEDATA_API_KEY", "IOR_NOTIFY_WEBHOOK_URL"]
+SECRET_ENV_NAMES = ["ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY", "TWELVEDATA_API_KEY", "IOR_NOTIFY_WEBHOOK_URL",
+                    "IOR_NTFY_TOPIC_URL"]

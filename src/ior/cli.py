@@ -90,6 +90,7 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default=None)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("migrate")
+    sub.add_parser("notify-test", help="re-send the latest published premarket report through the notify channel")
     sp = sub.add_parser("plan", help="show the job schedule for the next session")
     sp.add_argument("--now")
     for name in ("train", "premarket", "post-open"):
@@ -130,6 +131,16 @@ def main(argv=None) -> int:
     if args.cmd == "migrate":
         db = Database(cfg.db_path)
         print("migrations applied; tables ready at", cfg.db_path)
+        return 0
+    if args.cmd == "notify-test":
+        from .notify import notify
+        rep = Database(cfg.db_path).published_report(None, "premarket")
+        if rep is None:
+            print("no published premarket report yet")
+            return 1
+        rep = {**rep, "_test": True}
+        print(f"sending the {rep['session_date']} premarket report via channel '{cfg.notify_channel}'")
+        notify(cfg, rep)
         return 0
     if args.cmd == "plan":
         from .scheduler import plan
