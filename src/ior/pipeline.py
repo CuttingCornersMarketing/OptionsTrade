@@ -83,6 +83,9 @@ def train_model(md, fxsrc, cfg: Settings, before: date, store: Optional[ModelSto
     end = prev_trading_day(before)
     days = trading_days(end - timedelta(days=int((n_tr + n_val) * 1.5) + 10), end)[-(n_tr + n_val):]
     pr = build_panel(md, fxsrc, days, cfg)
+    if pr.panel.empty:
+        crit = [w.replace("CRITICAL: ", "", 1) for w in pr.warnings if w.startswith("CRITICAL")]
+        raise RuntimeError("training data unavailable: " + ("; ".join(crit) or "empty feature panel"))
     ranked = screen_and_rank(pr.panel, md, cfg)
     data = attach_labels(md, ranked[ranked["ineligible_reason"] == ""], cfg).dropna(subset=["label"])
     tr_days, val_days = days[:n_tr], days[n_tr:]
@@ -268,7 +271,10 @@ class Pipeline:
             try:
                 model = train_model(self.md, self.fx, cfg, d, self.store)
             except Exception as e:  # pragma: no cover - surfaced in report
-                warnings.append(f"CRITICAL: no model available ({type(e).__name__})")
+                if str(e).startswith("training data unavailable"):
+                    warnings.append("CRITICAL: no model available: its training data could not be loaded (see below)")
+                else:
+                    warnings.append(f"CRITICAL: no model available ({type(e).__name__})")
         if model is not None:
             vend = pd.Timestamp(model.metrics.get("val_end", model.train_end)).date()
             age = (d - vend).days

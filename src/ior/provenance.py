@@ -78,3 +78,30 @@ def classify_option_quote(
 
 
 ACTIONABLE_QUOTE_STATUSES = {QuoteStatus.CURRENT}
+
+
+_PROVIDER_KEYS = {
+    "alpaca": "ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY",
+    "twelvedata": "TWELVEDATA_API_KEY",
+}
+_PROVIDER_NAMES = {"alpaca": "Alpaca", "twelvedata": "Twelve Data"}
+
+
+def explain_unavailable(prov: "Provenance", what: str) -> str:
+    """Plain-language reason a data source failed, with the fix when it is a credentials problem."""
+    name = _PROVIDER_NAMES.get(prov.source, prov.source)
+    keys = _PROVIDER_KEYS.get(prov.source, "the API keys")
+    d = prov.detail or ""
+    if "HTTP 401" in d:
+        return (f"{name} rejected the API keys (HTTP 401 Unauthorized) while loading {what}. "
+                f"The keys in .env ({keys}) are wrong, expired or were replaced; for Alpaca, a paper-account "
+                f"reset or regenerating keys invalidates the old ones. Generate new keys in the {name} dashboard, "
+                f"update .env, then restart the scheduler.")
+    if "HTTP 403" in d:
+        return (f"{name} refused access (HTTP 403 Forbidden) while loading {what}. The keys work but lack "
+                f"permission for this data or feed; check the feed settings in .env and your {name} subscription.")
+    if "no API key" in d:
+        return f"No {name} API keys are set in .env ({keys}), so {what} could not be loaded."
+    if "HTTP 429" in d:
+        return f"{name} rate-limited the requests (HTTP 429) while loading {what}; it should recover on the next run."
+    return f"{what} unavailable from {name}" + (f" ({d})" if d else "")

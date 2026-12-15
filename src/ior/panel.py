@@ -15,7 +15,7 @@ from .config import Settings
 from .data.base import NewsItem
 from .features import (asof_join, add_derived, assert_no_leakage, cutoff_for, daily_features, strategy_panel)
 from .news import dedupe, news_features, point_in_time, score_items
-from .provenance import Provenance, SourceStatus
+from .provenance import Provenance, SourceStatus, explain_unavailable
 
 log = logging.getLogger(__name__)
 CONTEXT_SYMBOLS = ["SPY", "QQQ"]
@@ -62,6 +62,10 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
     assets = md.assets(last, include_inactive=True)
     res.provenance.append(assets.prov)
     a = assets.data
+    if assets.prov.status == SourceStatus.UNAVAILABLE or a.empty or "asset_type" not in a.columns:
+        res.warnings.append("CRITICAL: " + explain_unavailable(assets.prov, "the stock list")
+                            + " -- cannot rank or forecast")
+        return res
     # Only optionable common stocks can ever be eligible; SPY/QQQ are kept for market context.
     a = a[((a["asset_type"] == "common") & a["optionable"].fillna(False).astype(bool)) | a["symbol"].isin(CONTEXT_SYMBOLS)]
     symbols = a["symbol"].tolist()
@@ -70,7 +74,9 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
     bars = md.daily_bars(symbols, hist_start, hist_end)
     res.provenance.append(bars.prov)
     if bars.prov.status == SourceStatus.UNAVAILABLE or bars.data.empty:
-        res.warnings.append("CRITICAL: daily equity bars unavailable -- cannot rank or forecast")
+        why = (explain_unavailable(bars.prov, "daily price history") if bars.prov.status == SourceStatus.UNAVAILABLE
+               else "daily equity bars came back empty")
+        res.warnings.append(f"CRITICAL: {why} -- cannot rank or forecast")
         return res
     daily = bars.data
 
@@ -82,7 +88,8 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
         res.provenance.append(fx_f.prov)
         fx_df = fx_f.data if fx_f.prov.status != SourceStatus.UNAVAILABLE else None
         if fx_df is None:
-            res.warnings.append("FX data unavailable: forex context and FX features missing (imputed)")
+            res.warnings.append("FX data unavailable: " + explain_unavailable(fx_f.prov, "forex data")
+                                + "; forex context and FX features missing (imputed)")
 
     # FX overnight move per session date (prior close -> cutoff), used for features AND per-name FX beta.
     fx_rows = []
