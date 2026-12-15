@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+
+import pandas as pd
 import json
 import logging
 import os
@@ -82,6 +84,71 @@ def _opening_range_study(cfg, args) -> int:
     return 0
 
 
+def _research_cmd(cfg, args) -> int:
+    import json as _json
+    from .data import make_sources
+    from .pipeline import Pipeline, build_training_data, cache_dataset, load_cached_dataset
+    db = Database(cfg.db_path)
+    if args.cmd == "research-metrics":
+        from .metrics import summarize
+        from .outcomes import joined
+        df = joined(db, args.role)
+        if df.empty:
+            print("no journaled predictions yet")
+            return 0
+        for h, g in df.groupby("horizon"):
+            print(_json.dumps(summarize(g), indent=1, default=str))
+        return 0
+    md, fx = make_sources(cfg)
+    pipe = Pipeline(cfg, db, md, fx)
+    if args.cmd == "evaluate-outcomes":
+        print(pipe.evaluate_outcomes())
+        return 0
+    if args.cmd == "models":
+        if args.action == "rollback":
+            from datetime import date as _d, timedelta as _td
+            nxt = _d.today() + _td(days=1)
+            prev = pipe.store.rollback(nxt, args.reason)
+            print(f"rolled back to {prev}" if prev else "no previous champion to roll back to")
+            return 0
+        for e in pipe.store.events():
+            print(f"{e['created_at'][:19]}  {e['event']:22s} {e['version']:36s} from {e['effective_from'] or '-'}")
+        return 0
+    from . import attribution
+    from . import strategies as strat_mod
+    from .features import all_feature_columns
+    if args.prospective:
+        print(_json.dumps(attribution.prospective(db, "champion", store=True), indent=1, default=str))
+        return 0
+    if args.dataset == "build":
+        from datetime import date as _d, timedelta as _td
+        data, win = build_training_data(md, fx, cfg, _d.today() + _td(days=1))
+        cache_dataset(cfg, data, win)
+        blob = {"data": data, "windows": {k: [str(x) for x in v] for k, v in win.items()},
+                "synthetic": cfg.data_mode == "fixtures"}
+    else:
+        blob = load_cached_dataset(cfg, None if args.dataset == "latest" else args.dataset)
+    if blob is None:
+        print("no cached dataset yet; it is saved by the weekly retrain, or run with --dataset build "
+              "(downloads ~3.5 years of bars, about 2 hours on the free feed)")
+        return 1
+    data = blob["data"]
+    ho = set(pd.to_datetime(blob["windows"].get("holdout", [])).date)
+    pre = data[~data["date"].isin(ho)]
+    feats = all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
+    res = attribution.run_ablation(pre, feats, cfg.research, cfg.backtest.embargo_sessions, args.model, db=db,
+                                   synthetic=bool(blob.get("synthetic")))
+    if res.get("synthetic"):
+        print("NOTE: synthetic fixture data -- this tests the software, it is not evidence about markets")
+    print(f"window {res['data_window']}  rows {res['n_rows']}  days {res['n_days']}  model {res['model_kind']}"
+          + (f"  (reused run {res['reused_run']})" if res.get("reused_run") else ""))
+    print(f"{'source':32s} {'verdict':12s} {'gain':>9s} {'95% CI':>22s} {'p(holm)':>8s} {'folds+':>7s} {'influence':>9s}")
+    for s, r in sorted(res["sources"].items(), key=lambda kv: -kv[1]["mean_logloss_gain"]):
+        print(f"{r['label']:32s} {r['verdict']:12s} {r['mean_logloss_gain']:+9.5f} "
+              f"[{r['ci95'][0]:+.5f}, {r['ci95'][1]:+.5f}] {r['p_helps_holm']:8.3f} {r['folds_positive']:>3d}/{r['folds']:<3d} {r['influence']:9.2f}")
+    return 0
+
+
 def main(argv=None) -> int:
     _load_dotenv()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -91,6 +158,16 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("migrate")
     sub.add_parser("notify-test", help="re-send the latest published premarket report through the notify channel")
+    sub.add_parser("evaluate-outcomes", help="score matured journal predictions against what happened")
+    rm = sub.add_parser("research-metrics", help="forward performance from the journal (one horizon, with sample sizes)")
+    rm.add_argument("--role", default="champion")
+    sa = sub.add_parser("source-attribution", help="measure which research sources improve out-of-sample forecasts")
+    sa.add_argument("--dataset", default="latest", help="cached dataset path, 'latest', or 'build' to download one")
+    sa.add_argument("--model", default=None, help="logistic | tree (default from config)")
+    sa.add_argument("--prospective", action="store_true", help="forward check on journaled predictions instead")
+    md_ = sub.add_parser("models", help="champion/challenger registry")
+    md_.add_argument("action", choices=["list", "rollback"])
+    md_.add_argument("--reason", default="manual rollback")
     sp = sub.add_parser("plan", help="show the job schedule for the next session")
     sp.add_argument("--now")
     for name in ("train", "premarket", "post-open"):
@@ -132,6 +209,8 @@ def main(argv=None) -> int:
         db = Database(cfg.db_path)
         print("migrations applied; tables ready at", cfg.db_path)
         return 0
+    if args.cmd in ("evaluate-outcomes", "research-metrics", "source-attribution", "models"):
+        return _research_cmd(cfg, args)
     if args.cmd == "notify-test":
         from .notify import notify
         rep = Database(cfg.db_path).published_report(None, "premarket")

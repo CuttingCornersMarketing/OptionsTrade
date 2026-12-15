@@ -140,7 +140,7 @@ def to_html(report: Dict[str, Any], sort: str = "volatility") -> str:
 <style>body{{font:13px system-ui,sans-serif;margin:16px}}table{{border-collapse:collapse;width:100%}}
 td,th{{border-bottom:1px solid #ddd;padding:4px;vertical-align:top;text-align:left}}th{{background:#f4f4f4;position:sticky;top:0}}
 ul{{margin:0;padding-left:14px}}</style></head><body>{status_banner}
-<h2>{esc(report['title'])}</h2>
+<h2>{esc(report['title'])}</h2><p><a href="/lab">AI Research Lab: journal, outcomes, which sources help, models</a></p>
 <p><b>Session</b> {report['session_date']} · <b>Published</b> {esc(report['published_et'])} / {esc(report['published_ct'])} ·
 <b>Data cutoff</b> {esc(report['data_cutoff_et'])} · <b>Model</b> {esc(report['model_version'])} · <b>Kind</b> {report['kind']}</p>
 <p><b>{h['counts']['CALL']} CALL · {h['counts']['PUT']} PUT · {h['counts']['NO TRADE']} NO TRADE</b> ·

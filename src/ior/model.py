@@ -93,6 +93,27 @@ class FittedModel:
             out.append({"toward_up": pos, "toward_down": neg})
         return out
 
+    def source_contributions(self, df: pd.DataFrame, sources: Dict[str, List[str]]) -> List[Dict[str, float]]:
+        """Per row and research source: change in (P(up) - P(down)) caused by the source, measured by resetting
+        all of the source's features to their training medians. Positive pushes toward UP."""
+        if len(df) == 0:
+            return []
+        base = self.predict_proba(df)
+        edge = base[:, 0] - base[:, 1]
+        out = [dict() for _ in range(len(df))]
+        for s, cols in sources.items():
+            cols = [c for c in cols if c in self.features]
+            if not cols:
+                continue
+            d2 = df.copy()
+            for c in cols:
+                d2[c] = self.medians.get(c, 0.0)
+            p = self.predict_proba(d2)
+            eff = edge - (p[:, 0] - p[:, 1])
+            for i in range(len(df)):
+                out[i][s] = round(float(eff[i]), 5)
+        return out
+
     def save(self, path: str) -> None:
         with open(path, "wb") as f:
             pickle.dump(self, f)

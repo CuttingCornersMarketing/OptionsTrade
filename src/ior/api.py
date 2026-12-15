@@ -1,6 +1,7 @@
 """Read-only FastAPI service. Only GET routes exist; there is no trading or order endpoint."""
 from __future__ import annotations
 
+import json
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query
@@ -63,6 +64,41 @@ def create_app(cfg: Optional[Settings] = None, db: Optional[Database] = None) ->
     @app.get("/reports/{session_date}/export.json")
     def export_json(session_date: str, kind: str = "premarket"):
         return JSONResponse(_get(session_date, kind), headers={"Content-Disposition": f'attachment; filename="{session_date}-{kind}.json"'})
+
+    @app.get("/lab", response_class=HTMLResponse)
+    def lab_page():
+        from .lab import page
+        return HTMLResponse(page(db))
+
+    @app.get("/lab/overview")
+    def lab_overview():
+        from .lab import overview
+        return overview(db)
+
+    @app.get("/lab/metrics")
+    def lab_metrics(role: str = "champion"):
+        from .metrics import summarize
+        from .outcomes import joined
+        df = joined(db, role)
+        return {h: summarize(g) for h, g in df.groupby("horizon")} if len(df) else {}
+
+    @app.get("/lab/sources")
+    def lab_sources(limit: int = 5):
+        from .attribution import latest_runs, prospective
+        return {"backtest": latest_runs(db, "backtest_ablation", limit), "prospective": prospective(db, "champion")}
+
+    @app.get("/lab/journal")
+    def lab_journal(session_date: Optional[str] = None, role: Optional[str] = None, limit: int = 500):
+        from .outcomes import joined
+        df = joined(db, role)
+        if session_date:
+            df = df[df["session_date"] == session_date]
+        df = df.drop(columns=["features"]).tail(limit)
+        return JSONResponse(content=json.loads(df.to_json(orient="records")))
+
+    @app.get("/lab/models")
+    def lab_models():
+        return [dict(r) for r in db.conn.execute("SELECT * FROM model_events ORDER BY id")]
 
     @app.get("/", response_class=HTMLResponse)
     def watchlist(session_date: Optional[str] = None, kind: str = "premarket", sort: str = "volatility"):

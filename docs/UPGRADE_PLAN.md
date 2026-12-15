@@ -1,0 +1,149 @@
+# Research platform upgrade: assessment and plan
+
+Research only. The platform never places, routes, modifies or cancels orders, and never needs trading permissions.
+Every phase below keeps that guarantee (`src/ior/safety.py`; tests assert that no non-GET request is ever made,
+except a POST to the notification server you configure).
+
+## 1. Existing architecture (December 2026)
+
+| Layer | What exists | Where |
+|---|---|---|
+| Data | Alpaca (assets, daily and 5-minute bars, option snapshots, Benzinga news), Twelve Data FX, CSV option-quote import, synthetic fixtures for tests. Provenance (source, feed, as-of, received-at, status) on every fetch | `data/`, `provenance.py` |
+| Safety | GET-only HTTP client, blocked trading hosts and paths, audit log, secret redaction | `safety.py` |
+| Universe | ~13,000 listed → ~6,100 optionable common → eligibility checks (price, dollar volume, bars current, premarket activity) → candidate pool of 150 → options liquidity check → top N by volatility score | `panel.py` |
+| Features | Point-in-time panel with leakage assertion: momentum, volatility, gap/premarket, volume, earnings calendar, market context, FX, news, 6 strategy modules (ICT, FVG, IFVG, EMA stack, TEMA, fractals) | `features.py`, `strategies/` |
+| Label | Same session, open → close, with VWAP-persistence rule: UP / DOWN / RANGE | `labels.py` |
+| Model | Logistic baseline vs gradient-boosted trees, temperature calibration, thresholds tuned on a later validation window, tree kept only if it beats the baseline | `model.py` |
+| Decision | CALL / PUT / NO TRADE from calibrated probabilities, then data-quality and liquidity vetoes | `pipeline.py` |
+| Options | Contract matching (no 0DTE by default), debit spreads, optional credit spreads, IV vs expected-move check, fresh-quote requirement | `options.py` |
+| Schedule | NYSE calendar, restartable idempotent jobs, duplicate-proof publication, weekly retrain, launchd auto-start | `scheduler.py`, `calendar.py` |
+| Output | JSON / CSV / HTML report, read-only FastAPI viewer, ntfy push | `report.py`, `api.py`, `notify.py` |
+| Backtest | Walk-forward on fixtures, structure comparison, opening-range study on real IEX bars | `backtest/`, `opening_range.py` |
+
+## 2. Current model weaknesses (measured, not assumed)
+
+* **Weak signal.** The 12 Dec model's validation log loss is 1.081 vs 1.099 for a uniform guess: barely better than
+  chance. It is right 48% of the time when it signals, but it signals on only ~7.5% of name-days; the logistic baseline
+  produced no signals at all. Most reports are all NO TRADE, which is the honest outcome at this level of evidence.
+* **No forward record.** Predictions were logged (`prediction_log`) but never scored against what happened. There was
+  no way to know live accuracy, calibration or whether any input helps.
+* **No source accountability.** Every feature group enters the model with no test of whether it adds out-of-sample
+  value. FX and strategy signals show up as top "drivers" in many reports with no evidence they help.
+* **Newest model always wins.** The weekly retrain replaced the model automatically with no comparison against the
+  current one.
+* **Thin premarket data.** The free IEX feed leaves many names with no premarket prints, so only 18 to 27 names pass
+  eligibility instead of 50.
+* **Options outcomes not measurable.** Free Alpaca data has no historical bid/ask quotes, so hypothetical long-option
+  returns (entry at ask, exit at bid) cannot be scored yet.
+
+## 3. Missing capabilities versus the requested 22 phases
+
+Built in this round (see status table): permanent journal (12), outcome evaluation (13, underlying only), source
+contribution measurement (your priority; parts of 2, 15, 16, 17), purged chronological validation with locked holdout
+(17, part), champion/challenger with predeclared promotion rules and rollback (18), metrics with baselines and
+intervals (19, part), candidate funnel record (1, part), outcome-evaluation and attribution jobs (20, part), Research
+Lab page (21, part).
+
+Not built yet, mostly because they need data this deployment does not have:
+
+* Options flow, unusual activity, OI change history, IV rank/percentile history, historical bid/ask (5, 13 options
+  side): need OPRA quotes (Alpaca Algo Trader Plus or a vendor such as Polygon/ThetaData).
+* Short interest, institutional ownership, analyst revisions, transcripts, point-in-time fundamentals (6): need a
+  fundamentals vendor.
+* Social and search trend data (1, 3): need an authorised API.
+* Global news NLP, knowledge graph, event studies on 5-minute to 5-day windows (3, 4): partly possible on Alpaca news
+  plus SEC EDGAR (free); a company-relationship graph needs a licensed dataset.
+* Multi-horizon models (9), regime engine (7), ensemble of component models (8), strategy lab with Optuna (15),
+  feature drift monitoring (16): can be built on current data; next rounds.
+
+## 4. Architecture of what was added
+
+```
+premarket report ──► journal.record()  ──► prediction_journal (append-only, SQLite triggers block UPDATE/DELETE)
+                       │                    candidate_funnel   (every candidate, every stage, pass/reject + reason)
+                       └ challenger shadow predictions (role=challenger, never published)
+after the close ──► outcomes.evaluate() ──► prediction_outcomes (append-only; re-evaluation = new revision)
+                                              missing data recorded as status=missing, never dropped
+weekly retrain ──► labeled dataset cached (var/datasets) ──► attribution.run()
+                       │   purged walk-forward folds, leave-one-source-out refits,
+                       │   day-level block bootstrap, Holm correction ──► source_attribution_runs
+                       └ challenger model (all sources) + pruned challenger (sources that showed no benefit removed)
+                         ──► promotion.decide(): predeclared rules on a locked holdout ──► model_events
+prospective check ─► per-prediction source contributions in the journal, scored against matured outcomes
+viewer ──► /lab  Research Lab: journal, outcomes, metrics vs baselines, source contributions, models, data health
+```
+
+### How the platform decides which sources deserve influence
+
+1. **Sources, not single indicators.** Features are grouped into research sources (momentum, volatility, gap and
+   premarket, volume, earnings calendar, market context, forex, news, and each strategy module). Correlated indicators
+   are judged together, so a source can't look useful just by duplicating another.
+2. **Out-of-sample only.** Purged walk-forward folds: train on earlier sessions, leave an embargo gap, test on later
+   sessions. Preprocessing, medians and calibration are fitted inside each training fold.
+3. **Leave-one-source-out.** For each fold the model is refitted without one source; the change in test log loss
+   (a proper scoring rule, so a model can't win by abstaining) is that source's contribution.
+4. **Uncertainty.** Contributions are averaged per test day and resampled with a moving-block bootstrap over days,
+   giving a confidence interval. Holm's correction controls false discoveries across sources.
+5. **Verdict and influence.** `helps` (interval above zero after correction), `hurts` (interval below zero),
+   `no evidence`. The influence weight shrinks toward zero as evidence weakens. A challenger model is trained with the
+   unhelpful sources removed, and it only replaces the champion if it passes the promotion rules.
+6. **Prospective check.** Each journaled prediction stores how much each source pushed it toward up or down. As
+   outcomes mature, the platform measures whether each source's pushes were right, on predictions made before the
+   outcome was known. Backtest evidence and forward evidence are reported separately.
+7. **History.** Every run is stored with its data window and configuration hash, so trends in a source's value are
+   visible and identical experiments on identical data are not repeated.
+
+## 5. Required APIs and subscriptions
+
+| Capability | Provider | Status | Approx. cost |
+|---|---|---|---|
+| Stocks, bars, news, option snapshots (indicative) | Alpaca free | in use | $0 |
+| FX | Twelve Data free | in use | $0 |
+| SEC filings | SEC EDGAR | free, needs a User-Agent with contact info | $0 |
+| Full-market SIP stock data, OPRA option quotes | Alpaca Algo Trader Plus | not purchased | ~$99/mo |
+| Historical option quotes/trades, flow | Polygon Options or ThetaData | not purchased | ~$30–200/mo |
+| Fundamentals, estimates, short interest | e.g. Financial Modeling Prep, Polygon | not purchased | ~$20–100/mo |
+| LLM extraction for news (optional) | Claude API | not configured | usage-based; budget cap required |
+
+Nothing is purchased or activated without your explicit approval.
+
+## 6. Operating cost now
+
+$0 per month for data. Electricity for an always-on Mac. Weekly retrain plus attribution: ~2 hours of GET requests
+within free rate limits, a few minutes of CPU.
+
+## 7. Implementation order
+
+1. Journal, funnel record, outcome evaluation, metrics (done).
+2. Source contribution measurement, purged validation, champion/challenger (done).
+3. Research Lab page (done, first version).
+4. Next: multi-horizon labels (15 min to 10 days) and per-horizon journals; regime classification; SEC EDGAR filings
+   and news event typing; feature drift monitoring; strategy lab with Optuna.
+5. After a data subscription is approved: options outcome scoring with real bid/ask, IV rank, flow features.
+
+## Status by phase
+
+| Phase | Status |
+|---|---|
+| 1 Discovery funnel | Existing 4-stage funnel; every candidate's stage and reason now recorded. Social, options-volume and short-interest screens need data |
+| 2 Multi-timeframe TA | Existing daily/premarket features and strategies; source-level value now measured. More indicators: next round, admitted only if they pass attribution |
+| 3 News intelligence | Existing Alpaca news with dedupe and point-in-time handling. NLP/graph: not built |
+| 4 Event studies | Not built |
+| 5 Options intelligence | Existing matching and IV check. Flow/IV history: needs data |
+| 6 Fundamentals/macro | Not built (needs data) |
+| 7 Regimes | Not built |
+| 8 Ensemble | Existing baseline-vs-tree selection. Component ensemble: not built |
+| 9 Horizons | Single horizon (open to close), now labeled explicitly on every journal row |
+| 10 Decision engine | Existing, plus explicit horizon |
+| 11 Ranking | Existing |
+| 12 Journal | **Built** |
+| 13 Outcomes | **Built for the underlying.** Options: recorded as not evaluable until historical quotes are available |
+| 14 Mistake detection | Partial: outcome records tag likely causes from data (stale data, missing premarket, gap reversal) |
+| 15 Strategy lab | Partial: source ablation with experiment history |
+| 16 Continuous learning | Partial: weekly retrain → challenger, never overwrites the champion without testing |
+| 17 Validation | **Built:** chronological splits, embargo, locked holdout, block bootstrap, Holm correction |
+| 18 Champion/challenger | **Built** with predeclared rules, shadow predictions and rollback |
+| 19 Metrics | **Built (first version)**, with baselines, missing-outcome accounting and intervals |
+| 20 Scheduler | Outcome evaluation daily after the close; attribution and promotion weekly |
+| 21 Dashboard | **Research Lab page (first version)** |
+| 22 Reliability | Existing; journal immutability added |

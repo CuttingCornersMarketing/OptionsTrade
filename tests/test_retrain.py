@@ -43,8 +43,10 @@ def test_runs_once_and_model_is_used(pipe, cfg):
     now = et(SAT, 10)
     r = runner(pipe, cfg, now)
     assert r.run_once() == "retrain"
-    m = pipe.store.latest_before(date(2024, 6, 17))
-    assert m.metrics["val_end"] == "2024-06-14"                 # validated through Friday, nothing later
+    m = pipe.store.champion_for(date(2024, 6, 17))              # no champion existed -> bootstrap promotion
+    assert m.metrics["data_end"] == "2024-06-14"                # data through Friday, nothing later
+    assert m.metrics["val_end"] < "2024-05-20"                  # the last 20 sessions are a locked holdout
+    assert [e["event"] for e in pipe.store.events()] == ["registered_challenger", "promoted"]
     assert not r.retrain_due(now) and r.run_once() != "retrain"
 
 

@@ -87,6 +87,22 @@ class Runner:
             except Exception:
                 log.exception("weekly retrain failed; keeping the previous model")
                 return "retrain_failed"
+        if self.cfg.research.evaluate_outcomes:
+            d = self.outcomes_due(now)
+            if d is not None:
+                try:
+                    self.p.db.acquire_job("evaluate_outcomes", str(d))
+                    st = self.p.evaluate_outcomes(now)
+                    self.p.db.checkpoint_job("evaluate_outcomes", str(d), st)
+                    self.p.db.finish_job("evaluate_outcomes", str(d), True)
+                    log.info("evaluated outcomes through %s: %s", d, st)
+                    return "evaluate_outcomes"
+                except JobAlreadyRunning:
+                    pass
+                except Exception as e:
+                    log.exception("outcome evaluation failed")
+                    self.p.db.finish_job("evaluate_outcomes", str(d), False, f"{type(e).__name__}: {e}")
+                    return "evaluate_outcomes_failed"
         for j in plan(now, self.cfg):
             if j.at > now:
                 continue
@@ -95,6 +111,27 @@ class Runner:
                     self.p.post_close_ingest(j.session_date, now)
                 except JobAlreadyRunning:
                     pass
+        return None
+
+    def outcomes_due(self, now: datetime) -> Optional[date]:
+        """The latest session whose close (+delay) has passed and whose outcomes were not yet evaluated."""
+        delay = timedelta(minutes=self.cfg.research.outcome_delay_minutes_after_close)
+        d = now.astimezone(ET).date()
+        for _ in range(7):
+            try:
+                s = session(d)
+            except ValueError:
+                d -= timedelta(days=1)
+                continue
+            if s.close_utc + delay <= now:
+                row = self.p.db.job_status("evaluate_outcomes", str(d))
+                if row is None:
+                    return d
+                if row["status"] == "failed" and row["attempt"] < 3 and row["finished_at"] and \
+                        now - datetime.fromisoformat(row["finished_at"]) >= timedelta(hours=1):
+                    return d
+                return None
+            d -= timedelta(days=1)
         return None
 
     def retrain_due(self, now: datetime) -> bool:
@@ -116,11 +153,11 @@ class Runner:
             if row["status"] == "failed" and row["finished_at"] and \
                     now - datetime.fromisoformat(row["finished_at"]) < timedelta(hours=1):
                 return False            # back off an hour between attempts
-        m = self.p.store.latest_before(nxt)
+        from .pipeline import model_data_end
+        m = self.p.store.champion_for(nxt)
         if m is None:
             return True
-        vend = m.metrics.get("val_end", str(m.train_end))
-        return str(vend) < str(prev_trading_day(nxt))
+        return str(model_data_end(m)) < str(prev_trading_day(nxt))
 
     def _publish(self, d: date, now: datetime) -> str:
         try:

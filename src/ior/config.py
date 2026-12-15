@@ -146,6 +146,41 @@ class BacktestConfig:
 
 
 @dataclass
+class ResearchConfig:
+    """Journal, outcome evaluation, source attribution and champion/challenger rules. The promotion rules are
+    declared here, before any challenger is evaluated, and every decision records the values it used."""
+    journal_enabled: bool = True
+    horizon: str = "session_open_to_close"     # the label horizon the current model predicts
+    evaluate_outcomes: bool = True
+    outcome_delay_minutes_after_close: int = 45
+    # Locked holdout: the last N sessions of each training window are never used to fit, calibrate or tune.
+    holdout_sessions: int = 20
+    # Source attribution (leave-one-source-out on purged walk-forward folds)
+    attribution_enabled: bool = True
+    attribution_model: str = "logistic"        # logistic | tree (tree is ~10x slower)
+    attribution_folds: int = 5
+    attribution_min_train_sessions: int = 252
+    attribution_bootstrap: int = 2000
+    attribution_block_days: int = 5
+    attribution_alpha: float = 0.05
+    prune_no_evidence: bool = False            # pruned challenger drops only sources that hurt, unless True
+    # Champion / challenger promotion
+    challengers_enabled: bool = True
+    require_shadow_sessions: int = 3           # matured shadow predictions (sessions) before a challenger can win
+    min_holdout_days: int = 15
+    min_holdout_rows: int = 1000
+    promotion_margin: float = 0.0              # challenger must beat the champion's holdout log loss with CI < -margin
+    noninferiority_margin: float = 0.002       # stale champion: promote if challenger is not worse by more than this
+    max_champion_age_days: int = 28
+    max_ece_increase: float = 0.02             # calibration must not get worse by more than this
+    min_coverage_ratio: float = 0.5            # a challenger may not win by signalling far less often
+    shadow_max_logloss_increase: float = 0.01  # challenger's prospective shadow log loss vs champion's, same names
+    auto_rollback: bool = True
+    rollback_min_sessions: int = 10
+    rollback_margin: float = 0.02              # roll back if prospective log loss exceeds uniform ln(3) by this
+
+
+@dataclass
 class Settings:
     data_mode: str = "fixtures"
     db_path: str = "./var/ior.sqlite3"
@@ -160,6 +195,7 @@ class Settings:
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     opening_range: OpeningRangeConfig = field(default_factory=OpeningRangeConfig)
+    research: ResearchConfig = field(default_factory=ResearchConfig)
     notify_channel: str = "stdout"
 
     def to_dict(self) -> Dict[str, Any]:

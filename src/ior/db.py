@@ -50,11 +50,19 @@ class Database:
         return done
 
     def _exec_script(self, script: str) -> None:
+        """Run a migration statement by statement inside the caller's transaction. Statements are split with
+        sqlite3.complete_statement so trigger bodies (BEGIN ... ; END) stay whole."""
         import re
         no_comments = re.sub(r"--[^\n]*", "", script)
-        for stmt in no_comments.split(";"):
-            if stmt.strip():
-                self.conn.execute(stmt)
+        buf = ""
+        for part in no_comments.split(";"):
+            buf += part + ";"
+            if sqlite3.complete_statement(buf):
+                if buf.strip(" \n\t;"):
+                    self.conn.execute(buf)
+                buf = ""
+        if buf.strip(" \n\t;"):
+            self.conn.execute(buf)
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:

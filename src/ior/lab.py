@@ -1,0 +1,281 @@
+"""AI Research Lab: read-only page and JSON for the journal, outcomes, source contributions and models.
+
+Everything shown is read from the database; nothing here can change configuration, models or data. All text that
+came from outside (tickers, headlines, reasons) is HTML-escaped.
+"""
+from __future__ import annotations
+
+import html
+import json
+from typing import Any, Dict, List, Optional
+
+import pandas as pd
+
+from .attribution import latest_runs, prospective
+from .db import Database
+from .metrics import compare_roles, summarize
+from .outcomes import joined
+
+E = html.escape
+
+
+def overview(db: Database) -> Dict[str, Any]:
+    c = db.conn
+    one = lambda q, *a: c.execute(q, a).fetchone()[0]
+    ev = [dict(r) for r in c.execute("SELECT * FROM model_events ORDER BY id")]
+    champ = next((e for e in reversed(ev) if e["event"] in ("promoted", "rolled_back", "baseline_champion")), None)
+    decided = {e["version"] for e in ev if e["event"] in ("promoted", "rejected", "rolled_back", "baseline_champion")}
+    chall = [e for e in ev if e["event"] == "registered_challenger" and e["version"] not in decided]
+    last_cycle = c.execute("SELECT session_date, status, finished_at, checkpoint FROM jobs WHERE job_name='retrain' "
+                           "ORDER BY started_at DESC LIMIT 1").fetchone()
+    last_pub = c.execute("SELECT * FROM publications ORDER BY published_at DESC LIMIT 1").fetchone()
+    prov = c.execute("SELECT source, dataset, status, MAX(received_at) AS at FROM provenance_log "
+                     "WHERE session_date=(SELECT MAX(session_date) FROM provenance_log) GROUP BY source, dataset").fetchall()
+    return {
+        "predictions_journaled": one("SELECT COUNT(*) FROM prediction_journal WHERE role='champion'"),
+        "shadow_predictions": one("SELECT COUNT(*) FROM prediction_journal WHERE role='challenger'"),
+        "sessions_journaled": one("SELECT COUNT(DISTINCT session_date) FROM prediction_journal"),
+        "outcomes_matured": one("SELECT COUNT(DISTINCT prediction_id) FROM prediction_outcomes WHERE status='matured'"),
+        "outcomes_missing": one("SELECT COUNT(DISTINCT prediction_id) FROM prediction_outcomes WHERE status='missing'"),
+        "candidates_recorded": one("SELECT COUNT(*) FROM candidate_funnel WHERE ticker != '_UNIVERSE_'"),
+        "attribution_runs": one("SELECT COUNT(*) FROM source_attribution_runs"),
+        "champion": champ["version"] if champ else None,
+        "challengers": [e["version"] for e in chall],
+        "last_research_cycle": dict(last_cycle) if last_cycle else None,
+        "last_publication": dict(last_pub) if last_pub else None,
+        "data_sources": [dict(r) for r in prov],
+    }
+
+
+def _table(rows: List[Dict[str, Any]], cols: List[str], heads: Optional[List[str]] = None) -> str:
+    if not rows:
+        return "<p class='muted'>Nothing recorded yet.</p>"
+    h = "".join(f"<th>{E(x)}</th>" for x in (heads or cols))
+    body = "".join("<tr>" + "".join(f"<td>{E('' if r.get(c) is None else str(r.get(c)))}</td>" for c in cols) + "</tr>"
+                   for r in rows)
+    return f"<table><thead><tr>{h}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def _pct(x) -> str:
+    return "–" if x is None else f"{x * 100:.1f}%"
+
+
+def _rate(r: Optional[Dict[str, Any]]) -> str:
+    if not r or not r.get("n"):
+        return "– (n=0)"
+    lo, hi = r["ci95"]
+    return f"{_pct(r['rate'])} (n={r['n']}, 95% CI {_pct(lo)}–{_pct(hi)})"
+
+
+def _bar(v: float, scale: float) -> str:
+    w = min(100, abs(v) / scale * 100) if scale > 0 else 0
+    color = "#2f7d4a" if v > 0 else "#b3412e"
+    side = "left:50%" if v > 0 else f"right:50%"
+    return (f"<div class='bar'><div class='zero'></div><div style='position:absolute;{side};width:{w / 2:.1f}%;"
+            f"height:100%;background:{color}'></div></div>")
+
+
+def sources_section(db: Database) -> str:
+    runs = latest_runs(db, "backtest_ablation", 5)
+    out = ["<h2 id='sources'>Which research sources help</h2>",
+           "<p class='muted'>Leave-one-source-out on purged walk-forward folds: <b>gain</b> is how much worse the "
+           "out-of-sample log loss gets when the source is removed (positive = the source helps). Intervals come "
+           "from a block bootstrap over trading days; p-values are Holm-corrected across sources. "
+           "Influence is how much weight the evidence supports (0 to 1).</p>"]
+    if not runs:
+        out.append("<p class='muted'>No attribution run yet. It runs with the weekly retrain (Saturday), "
+                   "or on demand with <code>ior source-attribution</code>.</p>")
+    else:
+        r = runs[0]["results"]
+        if r.get("synthetic"):
+            out.append("<p class='warn'>Latest run used synthetic fixture data: it tests the software only and is not evidence about markets.</p>")
+        out.append(f"<p>Run {E(runs[0]['run_id'])} on {E(str(r['data_window']))}: {r['n_rows']:,} rows, {r['n_days']} days, "
+                   f"model {E(r['model_kind'])}, full-model test log loss {r['full_model_test_logloss']:.4f} "
+                   f"(uniform guess {r['uniform_logloss']:.4f}).</p>")
+        items = sorted(r["sources"].items(), key=lambda kv: -kv[1]["mean_logloss_gain"])
+        scale = max([abs(v["mean_logloss_gain"]) for _, v in items] + [1e-9])
+        rows = "".join(
+            f"<tr><td>{E(v['label'])}</td><td class='v-{E(v['verdict'])}'>{E(v['verdict'].replace('_', ' '))}</td>"
+            f"<td>{_bar(v['mean_logloss_gain'], scale)}</td><td>{v['mean_logloss_gain']:+.5f}</td>"
+            f"<td>[{v['ci95'][0]:+.5f}, {v['ci95'][1]:+.5f}]</td><td>{v['p_helps_holm']:.3f}</td>"
+            f"<td>{v['folds_positive']}/{v['folds']}</td><td>{v['influence']:.2f}</td></tr>" for _, v in items)
+        out.append("<table><thead><tr><th>Source</th><th>Verdict</th><th></th><th>Gain</th><th>95% CI</th>"
+                   f"<th>p (helps, Holm)</th><th>Folds +</th><th>Influence</th></tr></thead><tbody>{rows}</tbody></table>")
+        if len(runs) > 1:
+            hist = []
+            for run in runs:
+                rr = run["results"]
+                hist.append({"run": run["run_id"], "window": " to ".join(rr["data_window"]),
+                             "helps": ", ".join(rr["summary"]["helps"]) or "none",
+                             "hurts": ", ".join(rr["summary"]["hurts"]) or "none"})
+            out.append("<h3>History</h3>" + _table(hist, ["run", "window", "helps", "hurts"]))
+    pro = prospective(db, "champion")
+    out.append("<h3>Forward check on published predictions</h3>")
+    if not pro["sources"]:
+        out.append(f"<p class='muted'>{E(pro.get('note', 'no data'))}. Each journaled prediction stores how much every "
+                   "source pushed it toward up or down; once outcomes mature, those pushes are scored here.</p>")
+    else:
+        rows = [{"source": v["label"], "status": v["status"].replace("_", " "), "predictions": v["n"], "days": v["days"],
+                 "mean score": f"{v['mean_score']:+.5f}", "95% CI": f"[{v['ci95'][0]:+.5f}, {v['ci95'][1]:+.5f}]",
+                 "agreement": _pct(v["direction_agreement_when_pushing"])} for v in pro["sources"].values()]
+        out.append(_table(rows, list(rows[0].keys())))
+    return "".join(out)
+
+
+def metrics_section(db: Database) -> str:
+    df = joined(db, "champion")
+    out = ["<h2 id='performance'>Forward performance (published model)</h2>"]
+    if df.empty:
+        return "".join(out) + "<p class='muted'>No journaled predictions yet. The journal starts with the next published report.</p>"
+    for h, g in df.groupby("horizon"):
+        m = summarize(g)
+        o = m["outcomes"]
+        out.append(f"<h3>Horizon: {E(h)}</h3><p>{m['n_predictions']} predictions over {m['sessions']} sessions: "
+                   f"{o['matured']} evaluated, {o['missing']} missing data, {o['pending']} pending.</p>")
+        if "probability" in m:
+            p = m["probability"]
+            b = p["vs_uniform_daily_bootstrap"]
+            out.append("<ul>"
+                       f"<li>CALL precision: {_rate(m['call_precision'])}</li>"
+                       f"<li>PUT precision: {_rate(m['put_precision'])}</li>"
+                       f"<li>Wrong-way rate on signals: {_rate(m['wrong_way_rate'])}</li>"
+                       f"<li>Coverage (signals / names): {_rate(m['coverage'])}</li>"
+                       f"<li>NO TRADE on range days: {_rate(m['no_trade']['abstained_on_range'])} vs base range rate "
+                       f"{_rate(m['no_trade']['base_range_rate'])}; missed moves {m['no_trade']['missed_moves']}</li>"
+                       f"<li>Log loss {p['log_loss']:.4f} vs uniform {p['baseline_uniform_log_loss']:.4f} and climatology "
+                       f"{p['baseline_climatology_log_loss']:.4f}; daily difference vs uniform {b['mean']:+.4f} "
+                       f"(95% CI {b['lo']:+.4f} to {b['hi']:+.4f}, {b['n']} days)</li>"
+                       f"<li>Brier {p['brier']:.4f}; calibration error {p['ece']:.3f}</li>"
+                       f"<li>Options outcomes: {E(json.dumps(m['options_outcomes']))}</li></ul>")
+            out.append("<h4>Confusion (classification × what happened)</h4>" + _table(
+                [{"classification": k, **v} for k, v in m["confusion"].items()], ["classification", "UP", "DOWN", "RANGE"]))
+            out.append("<h4>Ranking quality</h4>" + _table(
+                [{"top": r["top"], "names": r["n"], "labelled move rate": _rate(r["labelled_move_rate"]),
+                  "mean |move|": f"{r['mean_abs_move_pct']:.2f}%" if r["mean_abs_move_pct"] is not None else "–",
+                  "directional accuracy": _rate(r["directional_accuracy"])} for r in m["ranking"]],
+                ["top", "names", "labelled move rate", "mean |move|", "directional accuracy"]))
+            if m.get("likely_causes"):
+                out.append("<h4>Most common error tags</h4>" + _table(
+                    [{"tag": k.replace("_", " "), "count": v} for k, v in m["likely_causes"].items()], ["tag", "count"]))
+    return "".join(out)
+
+
+def models_section(db: Database) -> str:
+    ev = [dict(r) for r in db.conn.execute("SELECT created_at, version, event, effective_from, detail FROM model_events ORDER BY id DESC LIMIT 40")]
+    rows = []
+    for e in ev:
+        d = json.loads(e["detail"] or "{}")
+        why = d.get("reason") or d.get("note") or ", ".join(f"{k}={v}" for k, v in (d.get("rules") or {}).items()) or \
+            (f"sources: {d.get('sources')}" + (f", dropped {', '.join(d.get('dropped', []))}" if d.get("dropped") else ""))
+        rows.append({"when": e["created_at"][:16], "event": e["event"].replace("_", " "), "model": e["version"],
+                     "from session": e["effective_from"] or "–", "detail": why})
+    out = ["<h2 id='models'>Champion and challengers</h2>",
+           "<p class='muted'>A retrain never replaces the published model directly. New models run in shadow for a week, "
+           "then must beat the champion on locked holdout sessions (and not do worse in shadow) under rules set in "
+           "advance. Every decision is kept.</p>", _table(rows, ["when", "event", "model", "from session", "detail"])]
+    jd = joined(db)
+    champs = jd[jd["role"] == "champion"]["model_version"].unique()
+    shadows = jd[jd["role"] == "challenger"]["model_version"].unique()
+    comp = []
+    for ch in shadows:
+        for c in champs:
+            r = compare_roles(jd, c, ch)
+            if r["n"]:
+                b = r["diff_daily"]
+                comp.append({"challenger": ch, "champion": c, "names": r["n"], "sessions": r["sessions"],
+                             "log loss champion": f"{r['logloss_champion']:.4f}", "log loss challenger": f"{r['logloss_challenger']:.4f}",
+                             "difference (95% CI)": f"{b['mean']:+.4f} ({b['lo']:+.4f} to {b['hi']:+.4f})"})
+    out.append("<h3>Shadow comparisons on identical names</h3>" + _table(comp, list(comp[0].keys()) if comp else []))
+    return "".join(out)
+
+
+def history_section(db: Database, limit: int = 150) -> str:
+    df = joined(db, "champion")
+    out = ["<h2 id='history'>Prediction history</h2>"]
+    if df.empty:
+        return "".join(out) + "<p class='muted'>Nothing journaled yet.</p>"
+    df = df.sort_values(["session_date", "vol_rank"], ascending=[False, True]).head(limit)
+    rows = [{"session": r.session_date, "rank": r.vol_rank, "ticker": r.ticker, "call": r.classification,
+             "P up/down/range": f"{r.p_up:.2f}/{r.p_down:.2f}/{r.p_range:.2f}", "data": r.data_quality,
+             "outcome": r.label if r.outcome_status == "matured" else (r.outcome_status or "pending"),
+             "open→close": f"{r.oc_ret * 100:+.2f}%" if pd.notna(r.oc_ret) else "–",
+             "hit": {1: "yes", 0: "no"}.get(r.direction_hit if pd.notna(r.direction_hit) else None, "–"),
+             "tags": ", ".join(json.loads(r.likely_causes)) if isinstance(r.likely_causes, str) else ""}
+            for r in df.itertuples()]
+    out.append(_table(rows, list(rows[0].keys())))
+    miss = joined(db, "champion")
+    miss = miss[(miss["classification"] == "NO TRADE") & miss["label"].isin(["UP", "DOWN"])]
+    out.append("<h2 id='missed'>Missed opportunities</h2><p class='muted'>NO TRADE names that made a labelled move. "
+               "Some are correct abstentions (the move was not predictable from the inputs); recurring patterns here "
+               "are hypotheses for the research lab, not proof of a fixable mistake.</p>")
+    out.append(_table([{"session": r.session_date, "ticker": r.ticker, "model said": r.direction_signal,
+                        "P up/down": f"{r.p_up:.2f}/{r.p_down:.2f}", "moved": r.label,
+                        "open→close": f"{r.oc_ret * 100:+.2f}%"} for r in miss.sort_values("session_date", ascending=False).head(50).itertuples()],
+                      ["session", "ticker", "model said", "P up/down", "moved", "open→close"]))
+    return "".join(out)
+
+
+def funnel_section(db: Database) -> str:
+    rid = db.conn.execute("SELECT report_id FROM candidate_funnel ORDER BY id DESC LIMIT 1").fetchone()
+    out = ["<h2 id='funnel'>Candidate funnel (latest report)</h2>"]
+    if not rid:
+        return "".join(out) + "<p class='muted'>Recorded from the next published report.</p>"
+    rows = db.conn.execute("SELECT stage, passed, reason, COUNT(*) AS n FROM candidate_funnel WHERE report_id=? AND ticker!='_UNIVERSE_' "
+                           "GROUP BY stage, passed, reason ORDER BY stage DESC, n DESC", (rid[0],)).fetchall()
+    uni = db.conn.execute("SELECT reason FROM candidate_funnel WHERE report_id=? AND ticker='_UNIVERSE_'", (rid[0],)).fetchone()
+    if uni:
+        out.append(f"<p>Universe: {E(uni[0])}</p>")
+    out.append(_table([{"stage reached": r["stage"], "result": "published" if r["passed"] else "stopped", "reason": r["reason"],
+                        "names": r["n"]} for r in rows], ["stage reached", "result", "reason", "names"]))
+    return "".join(out)
+
+
+def health_section(db: Database) -> str:
+    ov = overview(db)
+    rows = [{"source": d["source"], "dataset": d["dataset"], "status": d["status"], "received": (d["at"] or "")[:19]}
+            for d in ov["data_sources"]]
+    return "<h2 id='health'>Research data health (latest session)</h2>" + _table(rows, ["source", "dataset", "status", "received"])
+
+
+NOT_BUILT = [
+    "Live market intelligence and breaking-news monitoring during market hours",
+    "Global news NLP, company relationship graph and event studies",
+    "Options flow, IV rank/percentile history and long-option outcome scoring (needs historical option quotes)",
+    "Fundamentals, macro releases and market regime monitor",
+    "Multiple prediction horizons (15 minutes to 10 days); today only open-to-close is predicted",
+    "Strategy lab with automated hyperparameter search",
+]
+
+
+def page(db: Database) -> str:
+    ov = overview(db)
+    cards = [("Predictions journaled", ov["predictions_journaled"]), ("Shadow predictions", ov["shadow_predictions"]),
+             ("Outcomes evaluated", ov["outcomes_matured"]), ("Outcomes missing data", ov["outcomes_missing"]),
+             ("Candidates recorded", ov["candidates_recorded"]), ("Attribution runs", ov["attribution_runs"])]
+    lc = ov["last_research_cycle"]
+    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("performance", "Performance"),
+                     ("models", "Models"), ("history", "History"), ("missed", "Missed"), ("funnel", "Funnel"), ("health", "Data health")])
+    body = (
+        "<h1>AI Research Lab</h1><p class='muted'>Research only: this platform never places orders. "
+        f"<a href='/'>Today's report</a> · {nav}</p>"
+        "<div class='cards'>" + "".join(f"<div class='card'><div class='n'>{v:,}</div><div>{E(k)}</div></div>" for k, v in cards) + "</div>"
+        f"<p>Champion: <b>{E(ov['champion'] or 'none registered yet (legacy model in use)')}</b>. "
+        f"Challengers in shadow: {E(', '.join(ov['challengers']) or 'none')}. "
+        f"Last research cycle: {E(str(lc['session_date']) + ' ' + lc['status'] if lc else 'never')}.</p>"
+        + sources_section(db) + metrics_section(db) + models_section(db) + history_section(db)
+        + funnel_section(db) + health_section(db)
+        + "<h2>Not built yet</h2><ul>" + "".join(f"<li>{E(x)}</li>" for x in NOT_BUILT) + "</ul>"
+        "<p class='muted'>See docs/UPGRADE_PLAN.md for the plan and what each needs.</p>"
+    )
+    css = ("body{font:14px/1.45 -apple-system,system-ui,sans-serif;margin:24px auto;max-width:1150px;padding:0 16px;color:#1d1d1f}"
+           "h1{margin-bottom:4px}h2{margin-top:36px;border-bottom:1px solid #ddd;padding-bottom:4px}"
+           "table{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}th,td{border-bottom:1px solid #eee;padding:5px 8px;text-align:left;vertical-align:top}"
+           "th{background:#f6f6f7}.muted{color:#6e6e73}.warn{background:#fff4e5;padding:8px;border-radius:6px}"
+           ".cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px;margin:14px 0}"
+           ".card{background:#f6f6f7;border-radius:10px;padding:12px}.card .n{font-size:22px;font-weight:600}"
+           ".bar{position:relative;width:180px;height:12px;background:#f2f2f2}.zero{position:absolute;left:50%;top:0;bottom:0;width:1px;background:#999}"
+           ".v-helps{color:#2f7d4a;font-weight:600}.v-hurts{color:#b3412e;font-weight:600}.v-no_evidence{color:#6e6e73}"
+           "code{background:#f2f2f2;padding:1px 4px;border-radius:4px}"
+           "@media (prefers-color-scheme: dark){body{background:#111;color:#eee}th,.card{background:#1d1d1f}td,th{border-color:#333}.bar{background:#222}code{background:#222}}")
+    return (f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>AI Research Lab</title><style>{css}</style></head><body>{body}</body></html>")

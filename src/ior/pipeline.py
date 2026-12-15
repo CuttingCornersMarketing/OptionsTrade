@@ -6,7 +6,7 @@ import logging
 import uuid
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -54,46 +54,188 @@ def attach_labels(md, panel: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
     return out
 
 
+CHAMPION_EVENTS = ("promoted", "rolled_back", "baseline_champion")
+
+
+def model_data_end(m: FittedModel) -> date:
+    return pd.Timestamp(m.metrics.get("data_end") or m.metrics.get("val_end") or m.train_end).date()
+
+
 class ModelStore:
+    """Model files plus an append-only registry of champion/challenger events (model_events)."""
+
     def __init__(self, root: str, db: Database):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db = db
+        self._cache: Dict[str, FittedModel] = {}
+
+    def load(self, version: str) -> Optional[FittedModel]:
+        if version not in self._cache:
+            p = self.root / f"{version}.pkl"
+            if not p.exists():
+                return None
+            self._cache[version] = FittedModel.load(str(p))
+        return self._cache[version]
 
     def latest_before(self, d: date) -> Optional[FittedModel]:
+        """Newest model whose data ends before d (legacy selection, used only before any registry event exists)."""
         best = None
         for p in sorted(self.root.glob("*.pkl")):
             m = FittedModel.load(str(p))
-            if pd.Timestamp(m.metrics.get("val_end", m.train_end)).date() < d and (best is None or m.metrics.get("val_end", "") > best.metrics.get("val_end", "")):
+            if model_data_end(m) < d and (best is None or model_data_end(m) > model_data_end(best)):
                 best = m
         return best
 
     def save(self, m: FittedModel) -> str:
         path = self.root / f"{m.version}.pkl"
         m.save(str(path))
+        self._cache[m.version] = m
         self.db.save_model_version(m.version, m.kind, m.train_start, m.train_end,
                                    {"min_prob": m.min_prob, "min_margin": m.min_margin, "temperature": m.temperature,
                                     "features": m.features, **m.metrics})
         return str(path)
 
+    # ------------------------------------------------------------------ registry
+    def events(self) -> List[Dict[str, Any]]:
+        return [dict(r) for r in self.db.conn.execute("SELECT * FROM model_events ORDER BY id")]
 
-def train_model(md, fxsrc, cfg: Settings, before: date, store: Optional[ModelStore] = None) -> FittedModel:
-    """Train on the most recent train+validation sessions that END before `before` (no same-day data)."""
+    def add_event(self, version: str, event: str, effective_from: Optional[str], detail: Dict[str, Any]) -> None:
+        self.db.conn.execute("INSERT INTO model_events(created_at, version, event, effective_from, detail) VALUES (?,?,?,?,?)",
+                             (utcnow().isoformat(), version, event, effective_from, json.dumps(detail, default=str)))
+
+    def has_registry(self) -> bool:
+        return self.db.conn.execute("SELECT 1 FROM model_events WHERE event IN (?,?,?) LIMIT 1", CHAMPION_EVENTS).fetchone() is not None
+
+    def champion_version_for(self, d: date) -> Optional[str]:
+        rows = self.db.conn.execute(
+            "SELECT version FROM model_events WHERE event IN (?,?,?) AND COALESCE(effective_from, '') <= ? ORDER BY id DESC",
+            (*CHAMPION_EVENTS, str(d))).fetchall()
+        for r in rows:
+            m = self.load(r["version"])
+            if m is not None and model_data_end(m) < d:
+                return r["version"]
+        return None
+
+    def champion_for(self, d: date) -> Optional[FittedModel]:
+        """The published model for session d. Before the registry has any champion event, falls back to the newest
+        model (legacy behaviour)."""
+        if not self.has_registry():
+            return self.latest_before(d)
+        v = self.champion_version_for(d)
+        return self.load(v) if v else None
+
+    def challengers_for(self, d: date, limit: int = 3) -> List[FittedModel]:
+        """Challengers registered on or before d that were not yet promoted or rejected (run in shadow)."""
+        champ = self.champion_version_for(d) if self.has_registry() else None
+        ev = self.events()
+        decided = {e["version"] for e in ev if e["event"] in ("promoted", "rejected", "rolled_back", "baseline_champion")}
+        out = []
+        for e in reversed(ev):
+            if e["event"] != "registered_challenger" or e["version"] in decided or e["version"] == champ:
+                continue
+            if (e["effective_from"] or "") > str(d):
+                continue
+            m = self.load(e["version"])
+            if m is not None and model_data_end(m) < d and m.version not in {x.version for x in out}:
+                out.append(m)
+            if len(out) >= limit:
+                break
+        return out
+
+    def ensure_baseline(self, d: date) -> Optional[str]:
+        """First use of the registry: record the model currently in use as the baseline champion."""
+        if self.has_registry():
+            return None
+        m = self.latest_before(d)
+        if m is None:
+            return None
+        self.add_event(m.version, "baseline_champion", "1900-01-01",
+                       {"reason": "model in use when the champion/challenger registry was introduced"})
+        return m.version
+
+    def previous_champion(self, d: date) -> Optional[str]:
+        cur = self.champion_version_for(d)
+        seen = []
+        for r in self.db.conn.execute("SELECT version FROM model_events WHERE event IN (?,?,?) ORDER BY id DESC", CHAMPION_EVENTS):
+            if r["version"] != cur and r["version"] not in seen and self.load(r["version"]) is not None:
+                return r["version"]
+            seen.append(r["version"])
+        return None
+
+    def rollback(self, d: date, reason: str, detail: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        prev = self.previous_champion(d)
+        if prev is None:
+            return None
+        self.add_event(prev, "rolled_back", str(d), {"reason": reason, "replaced": self.champion_version_for(d), **(detail or {})})
+        return prev
+
+
+def training_windows(cfg: Settings, before: date) -> Dict[str, List[date]]:
+    """Chronological split ending at the last session before `before`:
+    train | embargo | validation (calibration + thresholds) | embargo | locked holdout (never fitted or tuned on)."""
     n_tr, n_val = cfg.backtest.train_sessions, cfg.backtest.validation_sessions
+    n_ho, emb = cfg.research.holdout_sessions, max(0, cfg.backtest.embargo_sessions)
+    total = n_tr + emb + n_val + (emb + n_ho if n_ho else 0)
     end = prev_trading_day(before)
-    days = trading_days(end - timedelta(days=int((n_tr + n_val) * 1.5) + 10), end)[-(n_tr + n_val):]
-    pr = build_panel(md, fxsrc, days, cfg)
+    days = trading_days(end - timedelta(days=int(total * 1.5) + 10), end)[-total:]
+    tr = days[:n_tr]
+    val = days[n_tr + emb:n_tr + emb + n_val]
+    ho = days[-n_ho:] if n_ho else []
+    return {"all": days, "train": tr, "validation": val, "holdout": ho}
+
+
+def build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple[pd.DataFrame, Dict[str, List[date]]]:
+    """Point-in-time features and outcome labels for every session in the training windows."""
+    win = training_windows(cfg, before)
+    pr = build_panel(md, fxsrc, win["all"], cfg)
     if pr.panel.empty:
         crit = [w.replace("CRITICAL: ", "", 1) for w in pr.warnings if w.startswith("CRITICAL")]
         raise RuntimeError("training data unavailable: " + ("; ".join(crit) or "empty feature panel"))
     ranked = screen_and_rank(pr.panel, md, cfg)
     data = attach_labels(md, ranked[ranked["ineligible_reason"] == ""], cfg).dropna(subset=["label"])
-    tr_days, val_days = days[:n_tr], days[n_tr:]
-    tr, val = data[data["date"].isin(tr_days)], data[data["date"].isin(val_days)]
-    feats = all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
+    return data, win
+
+
+def cache_dataset(cfg: Settings, data: pd.DataFrame, win: Dict[str, List[date]], keep: int = 4) -> Optional[str]:
+    """Keep the labelled dataset so attribution and studies can rerun without re-downloading two hours of bars."""
+    try:
+        d = Path(cfg.db_path).parent / "datasets"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"dataset-{win['all'][-1]}.pkl.gz"
+        pd.to_pickle({"data": data, "windows": {k: [str(x) for x in v] for k, v in win.items()},
+                      "synthetic": cfg.data_mode == "fixtures"}, path, compression="gzip")
+        for old in sorted(d.glob("dataset-*.pkl.gz"))[:-keep]:
+            old.unlink()
+        return str(path)
+    except Exception as e:  # caching is an optimisation; never fail training over it
+        log.warning("could not cache training dataset: %s", type(e).__name__)
+        return None
+
+
+def load_cached_dataset(cfg: Settings, path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    d = Path(cfg.db_path).parent / "datasets"
+    p = Path(path) if path else (sorted(d.glob("dataset-*.pkl.gz"))[-1] if d.exists() and list(d.glob("dataset-*.pkl.gz")) else None)
+    return pd.read_pickle(p, compression="gzip") if p and p.exists() else None
+
+
+def train_model(md, fxsrc, cfg: Settings, before: date, store: Optional[ModelStore] = None,
+                features: Optional[List[str]] = None, prepared: Optional[Tuple[pd.DataFrame, Dict[str, List[date]]]] = None,
+                note: str = "") -> FittedModel:
+    """Fit on the train window, calibrate and tune thresholds on the validation window, and score the locked
+    holdout for the record. Uses only sessions that END before `before` (no same-day data)."""
+    data, win = prepared if prepared is not None else build_training_data(md, fxsrc, cfg, before)
+    tr = data[data["date"].isin(win["train"])]
+    val = data[data["date"].isin(win["validation"])]
+    feats = features or all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
     m, rep = train_select(tr, val, feats, cfg.signals, cfg.model_kind)
-    m.metrics["val_end"] = str(val_days[-1])
+    m.metrics["val_end"] = str(win["validation"][-1])
+    m.metrics["data_end"] = str(win["all"][-1])
+    m.metrics["holdout_window"] = json.dumps([str(win["holdout"][0]), str(win["holdout"][-1])]) if win["holdout"] else ""
     m.metrics["candidates"] = json.dumps(rep)
+    m.metrics["n_features"] = len(feats)
+    if note:
+        m.metrics["note"] = note
     if store:
         store.save(m)
     return m
@@ -128,6 +270,7 @@ class Pipeline:
     def __init__(self, cfg: Settings, db: Database, md, fxsrc, model_dir: Optional[str] = None):
         self.cfg, self.db, self.md, self.fx = cfg, db, md, fxsrc
         self.store = ModelStore(model_dir or str(Path(cfg.db_path).parent / "models"), db)
+        self._journal_ctx: Dict[str, Dict[str, Any]] = {}
 
     # -------------------------------------------------------------- jobs
     def post_close_ingest(self, session_date: date, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -139,7 +282,7 @@ class Pipeline:
             return cp
         try:
             if "model" not in cp:
-                m = self.store.latest_before(session_date) or train_model(self.md, self.fx, self.cfg, session_date, self.store)
+                m = self.champion_or_bootstrap(session_date)
                 cp["model"] = m.version
                 self.db.checkpoint_job(job, str(session_date), cp)
             self.db.finish_job(job, str(session_date), True)
@@ -148,23 +291,116 @@ class Pipeline:
             self.db.finish_job(job, str(session_date), False, f"{type(e).__name__}: {e}")
             raise
 
+    def champion_or_bootstrap(self, d: date) -> FittedModel:
+        """The champion for session d; if no model exists at all, train one and record it as the bootstrap champion."""
+        m = self.store.champion_for(d)
+        if m is not None:
+            return m
+        m = train_model(self.md, self.fx, self.cfg, d, self.store, note="bootstrap")
+        self.store.add_event(m.version, "promoted", "1900-01-01", {"reason": "bootstrap: no model existed"})
+        return m
+
     def retrain(self, session_date: date, now: Optional[datetime] = None) -> Dict[str, Any]:
-        """Train a fresh model on the most recent sessions before `session_date` (the next session).
-        Idempotent per session_date; on failure the previous model stays in use."""
+        """Weekly research cycle for the next session `session_date`:
+        1. build the labelled dataset once (cached under var/datasets);
+        2. measure each research source's out-of-sample contribution (never using the locked holdout);
+        3. compare last week's shadow challengers with the champion on the locked holdout and promote only if every
+           predeclared rule passes;
+        4. train new challengers (all sources, and one without the sources that hurt) to run in shadow next week.
+        Idempotent per session_date; on failure the champion stays in use."""
+        from . import attribution as attr_mod
+        from . import promotion
+        from .metrics import compare_roles
+        from .outcomes import joined
+        from .sources import drop_sources
         job = "retrain"
+        rc = self.cfg.research
         cp = self.db.acquire_job(job, str(session_date), stale_after=timedelta(hours=12))
         if cp.get("done"):
             return cp
         try:
-            m = train_model(self.md, self.fx, self.cfg, session_date, self.store)
-            cp = {"model": m.version, "val_end": m.metrics.get("val_end"), "kind": m.kind}
+            data, win = build_training_data(self.md, self.fx, self.cfg, session_date)
+            cache_dataset(self.cfg, data, win)
+            feats = all_feature_columns(list(strat_mod.build(self.cfg.strategies).keys()))
+            self.store.ensure_baseline(session_date)
+            synthetic = self.cfg.data_mode == "fixtures"
+            # 2. source attribution on train + validation days only
+            attr = None
+            if rc.attribution_enabled:
+                pre = data[~data["date"].isin(set(win["holdout"]))]
+                try:
+                    attr = attr_mod.run_ablation(pre, feats, rc, embargo=self.cfg.backtest.embargo_sessions, db=self.db,
+                                                 synthetic=synthetic)
+                except ValueError as e:      # not enough history for the requested folds
+                    log.warning("source attribution skipped: %s", e)
+                try:
+                    attr_mod.prospective(self.db, "champion", store=True)
+                except Exception:
+                    log.exception("prospective source check failed")
+            # 3. promotion decision for last week's challengers
+            decisions = []
+            champion = self.store.champion_for(session_date)
+            prev = self.store.challengers_for(session_date) if rc.challengers_enabled else []
+            if prev:
+                ho = data[data["date"].isin(set(win["holdout"]))]
+                jd = joined(self.db)
+                shadow = {c.version: compare_roles(jd, champion.version, c.version) for c in prev} if champion else {}
+                decisions = promotion.decide_promotion(champion, prev, ho, rc, session_date, shadow)
+                for dcs in decisions:
+                    self.store.add_event(dcs["version"], "promoted" if dcs["promote"] else "rejected",
+                                         str(session_date) if dcs["promote"] else None, dcs)
+            # 4. new challengers
+            new = []
+            if rc.challengers_enabled or self.store.champion_version_for(session_date) is None:
+                m_all = train_model(self.md, self.fx, self.cfg, session_date, self.store, features=feats,
+                                    prepared=(data, win), note="all sources")
+                new.append((m_all, {"sources": "all"}))
+                drop = attr_mod.pruned_sources(attr, rc.prune_no_evidence) if attr else []
+                keep = drop_sources(feats, drop)
+                if drop and keep:
+                    m_pr = train_model(self.md, self.fx, self.cfg, session_date, self.store, features=keep,
+                                       prepared=(data, win), note="pruned: " + ", ".join(drop))
+                    if m_pr.version != m_all.version:
+                        new.append((m_pr, {"sources": "pruned", "dropped": drop}))
+            for m, info in new:
+                self.store.add_event(m.version, "registered_challenger", str(session_date),
+                                     {**info, "attribution_run": (attr or {}).get("run_id"), "data_end": m.metrics.get("data_end")})
+            if self.store.champion_version_for(session_date) is None and new:
+                self.store.add_event(new[0][0].version, "promoted", str(session_date),
+                                     {"reason": "bootstrap: no champion existed"})
+            champ = self.store.champion_for(session_date)
+            cp = {"champion": champ.version if champ else None,
+                  "model": champ.version if champ else None,
+                  "data_end": str(win["all"][-1]), "val_end": str(win["validation"][-1]),
+                  "challengers": [m.version for m, _ in new],
+                  "promoted": [d["version"] for d in decisions if d["promote"]],
+                  "rejected": [d["version"] for d in decisions if not d["promote"]],
+                  "attribution_run": (attr or {}).get("run_id"),
+                  "attribution_summary": (attr or {}).get("summary")}
             self.db.checkpoint_job(job, str(session_date), cp)
             self.db.finish_job(job, str(session_date), True)
-            log.info("retrained model %s (validated through %s) for session %s", m.version, cp["val_end"], session_date)
+            log.info("research cycle for %s: champion %s, new challengers %s, promoted %s", session_date,
+                     cp["champion"], cp["challengers"], cp["promoted"])
             return cp
         except Exception as e:
             self.db.finish_job(job, str(session_date), False, f"{type(e).__name__}: {e}")
             raise
+
+    def evaluate_outcomes(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Score matured predictions and run the champion's prospective health check (auto-rollback)."""
+        from . import outcomes, promotion
+        now = now or utcnow()
+        stats = outcomes.evaluate(self.db, self.md, self.cfg, now)
+        rc = self.cfg.research
+        nxt = now.astimezone(ET).date() + timedelta(days=1)
+        champ_v = self.store.champion_version_for(nxt) if self.store.has_registry() else None
+        if rc.auto_rollback and champ_v:
+            why = promotion.rollback_due(self.db, champ_v, rc)
+            if why:
+                prev = self.store.rollback(nxt, "prospective log loss worse than a uniform forecast", why)
+                stats["rolled_back_to"] = prev
+                log.warning("champion %s rolled back to %s: %s", champ_v, prev, why)
+        return stats
 
     def premarket(self, session_date: date, now: Optional[datetime] = None, publish: bool = True) -> Dict[str, Any]:
         existing = self.db.publication(str(session_date), "premarket")
@@ -245,7 +481,21 @@ class Pipeline:
         (out / f"{stem}.json").write_text(to_json(report))
         (out / f"{stem}.csv").write_text(to_csv(report))
         (out / f"{stem}.html").write_text(to_html(report))
+        if report["kind"] == "premarket" and self.cfg.research.journal_enabled:
+            self._journal(report)
         notify(self.cfg, report)
+
+    def _journal(self, report: Dict[str, Any]) -> None:
+        from . import journal
+        ctx = self._journal_ctx.pop(report["report_id"], {})
+        try:
+            journal.record(self.db, report, ctx.get("features"), ctx.get("cols") or [], ctx.get("contrib"),
+                           ctx.get("shadow"), self.cfg.research.horizon, ctx.get("assumptions"))
+            if ctx.get("ranked") is not None:
+                journal.record_funnel(self.db, report["report_id"], report["session_date"], ctx["ranked"],
+                                      [r["ticker"] for r in report["rows"]], ctx.get("universe"))
+        except Exception:
+            log.exception("journal write failed for %s", report["report_id"])
 
     # -------------------------------------------------------------- report
     def build_report(self, d: date, kind: str, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -266,17 +516,16 @@ class Pipeline:
             "session_open_et": sess.open_et.strftime("%I:%M %p ET"), "session_close_et": sess.close_et.strftime("%I:%M %p ET"),
             "early_close": sess.early_close, "research_only": True,
         }
-        model = self.store.latest_before(d)
-        if model is None:
-            try:
-                model = train_model(self.md, self.fx, cfg, d, self.store)
-            except Exception as e:  # pragma: no cover - surfaced in report
-                if str(e).startswith("training data unavailable"):
-                    warnings.append("CRITICAL: no model available: its training data could not be loaded (see below)")
-                else:
-                    warnings.append(f"CRITICAL: no model available ({type(e).__name__})")
+        model = None
+        try:
+            model = self.champion_or_bootstrap(d)
+        except Exception as e:  # pragma: no cover - surfaced in report
+            if str(e).startswith("training data unavailable"):
+                warnings.append("CRITICAL: no model available: its training data could not be loaded (see below)")
+            else:
+                warnings.append(f"CRITICAL: no model available ({type(e).__name__})")
         if model is not None:
-            vend = pd.Timestamp(model.metrics.get("val_end", model.train_end)).date()
+            vend = model_data_end(model)
             age = (d - vend).days
             base["model_validated_through"] = str(vend)
             if age > cfg.schedule.stale_model_warn_days:
@@ -441,7 +690,44 @@ class Pipeline:
             "strategy_docs": {n: s.describe() for n, s in strat_mod.build(cfg.strategies).items()},
         }
         self.db.log_predictions(str(d), kind, model.version, rows)
+        if kind == "premarket" and cfg.research.journal_enabled:
+            self._stash_journal_context(rep, top, model, ranked, pr.universe_counts.get(d))
         return rep
+
+    def _stash_journal_context(self, rep: Dict[str, Any], top: pd.DataFrame, model: FittedModel,
+                               ranked: pd.DataFrame, universe_counts: Optional[Dict[str, int]]) -> None:
+        """Keep what the journal needs (model inputs, per-source pushes, challenger shadow forecasts) until publish."""
+        from .sources import sources_for
+        try:
+            order = [r["ticker"] for r in rep["rows"]]
+            feats_df = top.set_index("symbol").reindex(order).reset_index()
+            contrib = {"champion": model.source_contributions(feats_df, sources_for(model.features))}
+            shadow = []
+            if self.cfg.research.challengers_enabled:
+                for ch in self.store.challengers_for(date.fromisoformat(rep["session_date"])):
+                    if ch.version == model.version:
+                        continue
+                    p = ch.predict_proba(feats_df)
+                    dsig = decide(p, ch.min_prob, ch.min_margin)
+                    em = expected_move(ch, p, feats_df["rv20"].to_numpy())
+                    srows = []
+                    for i, r in enumerate(rep["rows"]):
+                        cls = str(dsig[i])
+                        if cls != "NO TRADE" and (r["data_quality"] == "bad" or r.get("options_liquidity") == "insufficient"):
+                            cls = "NO TRADE"        # same vetoes as the published forecast
+                        srows.append({"ticker": r["ticker"], "classification": cls, "direction_signal": str(dsig[i]),
+                                      "p_up": round(float(p[i, 0]), 4), "p_down": round(float(p[i, 1]), 4),
+                                      "p_range": round(float(p[i, 2]), 4), "expected_move_pct": round(float(em[i]) * 100, 3)})
+                    shadow.append({"version": ch.version, "rows": srows})
+                    contrib[ch.version] = ch.source_contributions(feats_df, sources_for(ch.features))
+            cols = sorted(set(model.features) | {f for ch in shadow for f in (self.store.load(ch["version"]).features)})
+            self._journal_ctx[rep["report_id"]] = {"features": feats_df, "cols": cols, "contrib": contrib,
+                                                   "shadow": shadow, "ranked": ranked, "universe": universe_counts,
+                                                   "assumptions": {"min_prob": model.min_prob, "min_margin": model.min_margin,
+                                                                   "min_abs_return": self.cfg.labels.min_abs_return,
+                                                                   "min_vwap_side_fraction": self.cfg.labels.min_vwap_side_fraction}}
+        except Exception:
+            log.exception("could not prepare journal context; the journal will record report fields only")
 
     def _incomplete(self, base: Dict[str, Any], warnings: List[str], model: Optional[FittedModel]) -> Dict[str, Any]:
         return {**base, "status": "incomplete", "model_version": model.version if model else "none", "model": {},
