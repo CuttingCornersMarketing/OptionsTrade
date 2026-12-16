@@ -105,6 +105,35 @@ def _research_cmd(cfg, args) -> int:
     if args.cmd == "evaluate-outcomes":
         print(pipe.evaluate_outcomes())
         return 0
+    if args.cmd == "study":
+        from . import attribution, horizons
+        from . import strategies as strat_mod
+        from .features import all_feature_columns
+        from .technical import CANDIDATES, candidate_columns
+        blob = load_cached_dataset(cfg)
+        if blob is None:
+            print("no saved history yet; run: ior source-attribution --dataset build")
+            return 1
+        data, syn = blob["data"], bool(blob.get("synthetic"))
+        data = data[~data["date"].isin(set(pd.to_datetime(blob["windows"].get("holdout", [])).date))]
+        feats = all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
+        champ = pipe.store.champion_for(research_asof(utcnow()))
+        feats += [f for f in (champ.features if champ else []) if f not in feats]
+        if args.what in ("indicators", "all"):
+            r = attribution.run_admission(data, feats, CANDIDATES, cfg.research, cfg.backtest.embargo_sessions,
+                                          attribution_kind(cfg, champ), db, syn)
+            for x in sorted(r["sources"].values(), key=lambda v: -v["gain"]):
+                print(f"{x['label']:48s} {x['verdict']:14s} {x['gain']:+.5f} [{x['ci95'][0]:+.5f}, {x['ci95'][1]:+.5f}] "
+                      f"p={x['p_holm']:.3f} folds {x['folds_positive']}/{x['folds']}")
+        if args.what in ("horizons", "all"):
+            data = horizons.with_daily_returns(md, data)
+            sets = {"current inputs": feats, "with new indicators": feats + [c for c in candidate_columns() if c in data and c not in feats]}
+            r = horizons.study(data, sets, cfg.research, ["logistic", "tree"], cfg.backtest.embargo_sessions, db, syn)
+            for x in r["rows"]:
+                print(f"{x['title']:30s} {x['inputs']:20s} {x['model']:9s} {x['skill']:+.5f} [{x['ci95'][0]:+.5f}, {x['ci95'][1]:+.5f}] "
+                      f"p={x['p_holm']:.3f} | direction {x['direction_skill']:+.5f} [{x['direction_ci95'][0]:+.5f}, {x['direction_ci95'][1]:+.5f}] "
+                      f"p={x['direction_p_holm']:.3f} | {x['verdict']}  mix {x['mix']}")
+        return 0
     if args.cmd == "models":
         if args.action == "rollback":
             from datetime import date as _d, timedelta as _td
@@ -166,6 +195,8 @@ def main(argv=None) -> int:
     sa.add_argument("--dataset", default="latest", help="cached dataset path, 'latest', or 'build' to download one")
     sa.add_argument("--model", default=None, help="logistic | tree (default: same type as the published model)")
     sa.add_argument("--prospective", action="store_true", help="forward check on journaled predictions instead")
+    st_ = sub.add_parser("study", help="test candidate indicators and forecast horizons on the saved history")
+    st_.add_argument("what", nargs="?", choices=["indicators", "horizons", "all"], default="all")
     md_ = sub.add_parser("models", help="champion/challenger registry")
     md_.add_argument("action", choices=["list", "rollback"])
     md_.add_argument("--reason", default="manual rollback")
@@ -210,7 +241,7 @@ def main(argv=None) -> int:
         db = Database(cfg.db_path)
         print("migrations applied; tables ready at", cfg.db_path)
         return 0
-    if args.cmd in ("evaluate-outcomes", "research-metrics", "source-attribution", "models"):
+    if args.cmd in ("evaluate-outcomes", "research-metrics", "source-attribution", "models", "study"):
         return _research_cmd(cfg, args)
     if args.cmd == "notify-test":
         from .notify import notify

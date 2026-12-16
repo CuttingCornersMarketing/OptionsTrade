@@ -16,6 +16,7 @@ from .data.base import NewsItem
 from .features import (asof_join, add_derived, assert_no_leakage, cutoff_for, daily_features, strategy_panel)
 from .news import dedupe, news_features, point_in_time, score_items
 from .provenance import Provenance, SourceStatus, explain_unavailable
+from .technical import PRIOR_COLS, session_shapes, technical_panel
 
 log = logging.getLogger(__name__)
 CONTEXT_SYMBOLS = ["SPY", "QQQ"]
@@ -87,6 +88,9 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
         fx_f = fxsrc.fx_bars(cfg.fx_pairs, datetime.combine(hist_start, time(0), UTC), max(cutoffs.values()))
         res.provenance.append(fx_f.prov)
         fx_df = fx_f.data if fx_f.prov.status != SourceStatus.UNAVAILABLE else None
+        if fx_f.prov.status == SourceStatus.PARTIAL:
+            res.warnings.append("FX data incomplete (" + ", ".join(fx_f.prov.extra.get("failed_pairs", [])) + " missing); the "
+                                "average dollar move is left blank rather than computed from fewer pairs")
         if fx_df is None:
             res.warnings.append("FX data unavailable: " + explain_unavailable(fx_f.prov, "forex data")
                                 + "; forex context and FX features missing (imputed)")
@@ -97,6 +101,7 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
     if fx_df is not None and len(fx_df):
         fx_sorted = {p: g.sort_values("ts") for p, g in fx_df.groupby("pair")}
         sgn = {"EUR/USD": -1, "GBP/USD": -1, "USD/JPY": 1, "USD/CAD": 1}
+        need = [p for p in cfg.fx_pairs if p in sgn]
         for i, d in enumerate(all_sessions[1:], 1):
             prev = all_sessions[i - 1]
             t0 = pd.Timestamp(datetime.combine(prev, time(16), ET).astimezone(UTC))
@@ -110,7 +115,8 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
                 if i0 >= 0 and i1 > i0 and (t1 - g["ts"].iat[i1]) <= pd.Timedelta(hours=3) and (t0 - g["ts"].iat[i0]) <= pd.Timedelta(hours=72):
                     chg[p] = float(np.log(g["close"].iat[i1] / g["close"].iat[i0]))
                     last_ts = max(last_ts, g["ts"].iat[i1]) if last_ts is not None else g["ts"].iat[i1]
-            vals = [sgn[p] * v for p, v in chg.items() if p in sgn]
+            # Every pair or nothing: an average over fewer pairs is a different quantity, and it would pass as normal.
+            vals = [sgn[p] * chg[p] for p in need] if all(p in chg for p in need) else []
             fx_rows.append({"date": d, "fx_usd_on": np.mean(vals) if vals else np.nan,
                             "fx_eurusd_on": chg.get("EUR/USD", np.nan), "fx_usdjpy_on": chg.get("USD/JPY", np.nan),
                             "_ts_fx": last_ts})
@@ -129,8 +135,6 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
             f = f.drop(columns=["_fxon"])
         else:
             f["fx_beta_est"] = np.nan
-        sp = strategy_panel(g, strats)
-        f = pd.concat([f.reset_index(drop=True), sp.drop(columns=["knowable_at"]).reset_index(drop=True)], axis=1)
         f["symbol"] = sym
         per_bar.append(f)
     per_bar_df = pd.concat(per_bar, ignore_index=True)
@@ -165,6 +169,13 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
     pre_rank = panel.groupby("date")["vol_score"].rank(ascending=False, method="first")
     panel = panel[(pre_rank <= cfg.universe.candidate_pool) | panel["symbol"].isin(CONTEXT_SYMBOLS)].reset_index(drop=True)
 
+    # 3c. Strategy states are slow to compute and play no part in the screen, so only surviving names get them.
+    pool = daily[daily["symbol"].isin(set(panel["symbol"]))]
+    sp = [strategy_panel(g, strats).drop(columns=["knowable_at"]).assign(symbol=s, bar_date=g["date"].sort_values().to_numpy())
+          for s, g in pool.groupby("symbol")]        # strategy_panel returns one row per bar, in date order
+    if sp:
+        panel = panel.merge(pd.concat(sp, ignore_index=True), on=["symbol", "bar_date"], how="left")
+
     # 4. Premarket -------------------------------------------------------------------------------
     syms = sorted(panel["symbol"].unique().tolist())
     if hasattr(md, "premarket_snapshot"):
@@ -178,6 +189,19 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
     panel["premarket_ok"] = panel["pm_last"].notna()
     panel["pm_last"] = panel["pm_last"].fillna(panel["close"])   # no premarket print -> no gap info (flagged)
     panel["pm_volume"] = panel["pm_volume"].fillna(0.0)
+
+    # 4b. Candidate technical indicators (completed bars only; unused by a model until they pass the admission test)
+    panel = panel.merge(technical_panel(daily, syms), on=["symbol", "bar_date"], how="left")
+    shapes = []
+    for d in days if cfg.research.prior_session_bars else []:
+        prev = session(prev_trading_day(d))
+        f = md.intraday_bars(panel.loc[panel["date"] == d, "symbol"].tolist(), prev.day, prev.open_utc, prev.close_utc)
+        if len(f.data):
+            shapes.append(session_shapes(f.data, prev.open_utc).assign(date=d))
+    panel = panel.merge(pd.concat(shapes, ignore_index=True) if shapes else pd.DataFrame(columns=["symbol", "date"] + PRIOR_COLS),
+                        on=["symbol", "date"], how="left")
+    for c in PRIOR_COLS:
+        panel[c] = panel[c].astype(float)
 
     # 5. FX ------------------------------------------------------------------------------------
     panel = panel.merge(fx_day, on="date", how="left")
@@ -253,6 +277,9 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
     spy = spy.rename(columns={"ret_5d": "mkt_ret5", "rv20": "mkt_rv20", "ret_20d": "mkt_ret20"})
     spy["mkt_gap"] = spy["pm_last"] / spy["close"] - 1
     panel = panel.merge(spy[["date", "mkt_gap", "mkt_ret5", "mkt_rv20", "mkt_ret20"]], on="date", how="left")
+
+    panel["rs_spy_5d"] = panel["ret_5d"] - panel["mkt_ret5"]
+    panel["rs_spy_20d"] = panel["ret_20d"] - panel["mkt_ret20"]
 
     panel = add_derived(panel)
     assert_no_leakage(panel)

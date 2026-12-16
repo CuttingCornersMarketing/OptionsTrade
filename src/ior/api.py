@@ -101,6 +101,11 @@ def create_app(cfg: Optional[Settings] = None, db: Optional[Database] = None) ->
         from .option_history import summary
         return summary(db)
 
+    @app.get("/lab/horizons")
+    def lab_horizons():
+        from .attribution import latest_runs
+        return {"horizons": latest_runs(db, "horizon_study", 1), "candidates": latest_runs(db, "admission", 1)}
+
     @app.get("/lab/audit")
     def lab_audit():
         from .audit import audit

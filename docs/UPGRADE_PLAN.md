@@ -132,23 +132,37 @@ within free rate limits, a few minutes of CPU.
 1. Journal, funnel record, outcome evaluation, metrics (done).
 2. Source contribution measurement, purged validation, champion/challenger (done).
 3. Research Lab page (done, first version).
-4. Next: multi-horizon labels (15 min to 10 days) and per-horizon journals; regime classification; SEC EDGAR filings
-   and news event typing; feature drift monitoring; strategy lab with Optuna.
+4. Multi-horizon forecasts, candidate indicators and regime labels (done). Next: SEC EDGAR filings and news event typing; feature drift monitoring; strategy lab with Optuna.
 5. After a data subscription is approved: options outcome scoring with real bid/ask, IV rank, flow features.
+
+## Measured results (2026-12-16)
+
+Walk-forward tests on 111,355 rows from 883 sessions (2023-05-10 to 2026-11-16; the locked holdout is excluded). Gains are
+reductions in log loss against the usual mix of outcomes. Reproduce with `ior study all`.
+
+* **Existing sources:** none clearly helps or hurts. Forex is closest (+0.0044, interval -0.0001 to +0.0089, corrected p 0.40).
+* **New indicators:** none of the 8 groups passed, alone or together (together +0.0008, interval -0.0007 to +0.0021).
+* **Horizons:** no horizon shows skill at predicting direction. The tree model does predict move *size* better than the
+  usual mix at 15, 30 and 60 minutes, next close, and 5 sessions (gains of about 0.009 to 0.011). The published
+  same-day horizon shows neither.
+
+An earlier run the same day reported that all the new indicators together helped (+0.0022, p 0.018). Its forex history
+was missing EUR/USD after a rate-limit failure; with complete data the effect was gone. A missing currency pair now
+blanks the average dollar move instead of silently averaging the rest.
 
 ## Status by phase
 
 | Phase | Status |
 |---|---|
 | 1 Discovery funnel | Existing 4-stage funnel; every candidate's stage and reason now recorded. Social, options-volume and short-interest screens need data |
-| 2 Multi-timeframe TA | Existing daily/premarket features and strategies; source-level value now measured. More indicators: next round, admitted only if they pass attribution |
+| 2 Multi-timeframe TA | **Built and tested:** 33 more inputs in 8 groups (daily, weekly/monthly, previous session's 5- and 30-minute bars, strength vs SPY). Computed and recorded daily, but none passed the admission test, so no model uses them. Retested weekly |
 | 3 News intelligence | Existing Alpaca news with dedupe and point-in-time handling. NLP/graph: not built |
 | 4 Event studies | Not built |
 | 5 Options intelligence | Contract matching and IV check, plus **twice-daily quote collection**: IV, skew, term structure, put/call ratios, implied move. IV rank appears after 60 collected days. Options flow needs paid data |
 | 6 Fundamentals/macro | Not built (needs data) |
 | 7 Regimes | **First version:** fixed-threshold SPY trend and volatility labels on every prediction, with skill per regime. Regime-specific models: not built |
 | 8 Ensemble | Existing baseline-vs-tree selection. Component ensemble: not built |
-| 9 Horizons | Single horizon (open to close), now labeled explicitly on every journal row |
+| 9 Horizons | **Built:** 15, 30 and 60 minutes, next close, and 3, 5 and 10 sessions, each with its own model, journal rows and scoring. Research only, never published as CALL/PUT |
 | 10 Decision engine | Existing, plus explicit horizon |
 | 11 Ranking | Existing |
 | 12 Journal | **Built** |

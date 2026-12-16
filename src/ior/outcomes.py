@@ -29,7 +29,7 @@ OPTION_NOT_EVALUABLE = ("historical option bid/ask quotes are not available from
 
 def _pending(db: Database, upto: date, reevaluate: bool = False) -> pd.DataFrame:
     q = """SELECT j.* FROM prediction_journal j
-           WHERE j.session_date <= ? AND j.kind = 'premarket'"""
+           WHERE j.session_date <= ? AND j.kind = 'premarket' AND j.role != 'horizon'"""
     if not reevaluate:
         q += " AND NOT EXISTS (SELECT 1 FROM prediction_outcomes o WHERE o.prediction_id = j.prediction_id)"
     return pd.read_sql_query(q, db.conn, params=[str(upto)])

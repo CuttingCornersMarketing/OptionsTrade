@@ -19,6 +19,7 @@ from .calendar import ET, UTC, is_trading_day, next_trading_day, prev_trading_da
 from .config import Settings
 from .db import Database, DuplicatePublication
 from .features import all_feature_columns, cutoff_for
+from .horizons import HorizonStore, open_returns
 from .labels import CLASSES, apply_rule
 from .model import FittedModel, decide, expected_move, train_select
 from .news import summarize
@@ -27,6 +28,7 @@ from .opening_range import analyze as or_analyze, judge as or_judge
 from .options import SELECTION_CRITERIA, build_candidates, choose, iv_check
 from .panel import PanelResult, build_panel, screen_and_rank
 from .provenance import QuoteStatus, SourceStatus, utcnow
+from .technical import CANDIDATES, candidate_columns
 from .report import FEATURE_LABELS, times_block, to_csv, to_html, to_json
 
 log = logging.getLogger(__name__)
@@ -48,7 +50,8 @@ def attach_labels(md, panel: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
             for sym, g in bars.groupby("symbol"):
                 lab = label_session(g, cfg.labels.min_abs_return, cfg.labels.min_vwap_side_fraction)
                 rows.append({"symbol": sym, "date": d, "oc_ret": lab["oc_ret"], "vwap_frac_above": lab["frac_above"],
-                             "vwap_frac_below": lab["frac_below"], "sess_open": g["open"].iloc[0], "sess_close": g["close"].iloc[-1]})
+                             "vwap_frac_below": lab["frac_below"], "sess_open": g["open"].iloc[0], "sess_close": g["close"].iloc[-1],
+                             **open_returns(g, s.open_utc)})
         t = pd.DataFrame(rows)
     out = panel.merge(t, on=["symbol", "date"], how="left")
     out["label"] = apply_rule(out["oc_ret"], out["vwap_frac_above"], out["vwap_frac_below"],
@@ -128,7 +131,7 @@ class ModelStore:
         v = self.champion_version_for(d)
         return self.load(v) if v else None
 
-    def challengers_for(self, d: date, limit: int = 3) -> List[FittedModel]:
+    def challengers_for(self, d: date, limit: int = 4) -> List[FittedModel]:
         """Challengers registered on or before d that were not yet promoted or rejected (run in shadow)."""
         champ = self.champion_version_for(d) if self.has_registry() else None
         ev = self.events()
@@ -224,7 +227,7 @@ def build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple[pd.Data
 def dataset_fingerprint(md, cfg: Settings) -> str:
     """Changes whenever saved rows would no longer match freshly built ones: data settings, feature code, CSV inputs."""
     src = Path(__file__).parent
-    files = [src / n for n in ("panel.py", "features.py", "labels.py", "news.py")]
+    files = [src / n for n in ("panel.py", "features.py", "labels.py", "news.py", "technical.py")]
     files += sorted((src / "strategies").glob("*.py")) + sorted((src / "data").glob("*.py"))
     csv_dir = getattr(md, "csv_dir", None)
     files += sorted(Path(csv_dir).glob("*.csv")) if csv_dir else []
@@ -233,7 +236,8 @@ def dataset_fingerprint(md, cfg: Settings) -> str:
         "mode": cfg.data_mode, "feed": getattr(md, "stock_feed", md.name), "fx_pairs": cfg.fx_pairs,
         "universe": c["universe"], "labels": c["labels"], "strategies": c["strategies"],
         "publish_minutes": cfg.schedule.publish_minutes_before_open,
-        "label_code": inspect.getsource(attach_labels)}, sort_keys=True, default=str).encode())
+        "prior_session_bars": cfg.research.prior_session_bars,
+        "label_code": inspect.getsource(attach_labels) + inspect.getsource(open_returns)}, sort_keys=True, default=str).encode())
     for f in files:
         h.update(f.name.encode() + f.read_bytes())
     return h.hexdigest()[:16]
@@ -248,6 +252,9 @@ def overlap_agreement(old: pd.DataFrame, new: pd.DataFrame, feats: List[str]) ->
         return {"rows": 0, "names": 0.0, "labels": 0.0, "features": {}, "worst_feature": None, "worst": 0.0}
     agree = {}
     for f in feats:
+        if f + "_old" not in m or f + "_new" not in m:
+            agree[f] = 0.0
+            continue
         a, b = m[f + "_old"].astype(float).to_numpy(), m[f + "_new"].astype(float).to_numpy()
         tol = 1e-6 + 0.01 * np.maximum(np.abs(a), np.abs(b))
         agree[f] = float(((np.abs(a - b) <= tol) | (np.isnan(a) & np.isnan(b))).mean())
@@ -290,7 +297,7 @@ def load_or_build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple
     history is not trusted and everything is downloaded again. The result is saved for the next run."""
     win = training_windows(cfg, before)
     fp = dataset_fingerprint(md, cfg)
-    feats = all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
+    feats = all_feature_columns(list(strat_mod.build(cfg.strategies).keys())) + candidate_columns()
     try:
         blob = load_cached_dataset(cfg)
     except Exception as e:
@@ -411,6 +418,7 @@ class Pipeline:
     def __init__(self, cfg: Settings, db: Database, md, fxsrc, model_dir: Optional[str] = None):
         self.cfg, self.db, self.md, self.fx = cfg, db, md, fxsrc
         self.store = ModelStore(model_dir or str(Path(cfg.db_path).parent / "models"), db)
+        self.horizons = HorizonStore(self.store.root)
         self._journal_ctx: Dict[str, Dict[str, Any]] = {}
 
     # -------------------------------------------------------------- jobs
@@ -449,7 +457,9 @@ class Pipeline:
         3. compare last week's shadow challengers with the champion on the locked holdout and promote only if every
            predeclared rule passes;
         4. train new challengers to run in shadow next week: all sources, one without the sources that hurt, and one
-           that gives each source influence in proportion to its evidence.
+           that gives each source influence in proportion to its evidence, and one that adds any candidate indicators
+           that improved out-of-sample forecasts;
+        5. retrain and measure the other forecast horizons.
         Idempotent per session_date; on failure the champion stays in use."""
         from . import attribution as attr_mod
         from . import promotion
@@ -465,6 +475,8 @@ class Pipeline:
             data, win, ds_info = load_or_build_training_data(self.md, self.fx, self.cfg, session_date)
             feats = all_feature_columns(list(strat_mod.build(self.cfg.strategies).keys()))
             self.store.ensure_baseline(session_date)
+            champ0 = self.store.champion_for(session_date)
+            feats += [f for f in (champ0.features if champ0 else []) if f not in feats]     # keep indicators admitted earlier
             synthetic = self.cfg.data_mode == "fixtures"
             # 2. source attribution on train + validation days only
             attr = None
@@ -513,6 +525,12 @@ class Pipeline:
                         new.append((m_w, {"sources": "weighted", "weights": weights}))
                     except Exception:      # an extra candidate must never cost the weekly cycle its other results
                         log.exception("source-weighted challenger failed")
+                admission = self._admission(data, win, feats, session_date, synthetic) if rc.admission_enabled else None
+                if admission and admission["admitted"]:
+                    extra = [c for s in admission["admitted"] for c in admission["sources"][s]["features"]]
+                    m_x = train_model(self.md, self.fx, self.cfg, session_date, self.store, features=feats + extra,
+                                      prepared=(data, win), note="added: " + ", ".join(admission["admitted"]))
+                    new.append((m_x, {"sources": "expanded", "added": admission["admitted"]}))
             for m, info in new:
                 self.store.add_event(m.version, "registered_challenger", str(session_date),
                                      {**info, "attribution_run": (attr or {}).get("run_id") or (attr or {}).get("reused_run"), "data_end": m.metrics.get("data_end")})
@@ -528,6 +546,8 @@ class Pipeline:
                   "rejected": [d["version"] for d in decisions if not d["promote"]],
                   "attribution_run": (attr or {}).get("run_id"),
                   "attribution_summary": (attr or {}).get("summary"), "dataset": ds_info}
+            if rc.horizons_enabled:
+                cp["horizons"] = self.train_horizons(data, win, feats, synthetic)
             self.db.checkpoint_job(job, str(session_date), cp)
             self.db.finish_job(job, str(session_date), True)
             log.info("research cycle for %s: champion %s, new challengers %s, promoted %s", session_date,
@@ -536,6 +556,43 @@ class Pipeline:
         except Exception as e:
             self.db.finish_job(job, str(session_date), False, f"{type(e).__name__}: {e}")
             raise
+
+    def _admission(self, data, win, feats, session_date, synthetic) -> Optional[Dict[str, Any]]:
+        from .attribution import run_admission
+        try:
+            return run_admission(data[~data["date"].isin(set(win["holdout"]))], feats, CANDIDATES, self.cfg.research,
+                                 self.cfg.backtest.embargo_sessions, attribution_kind(self.cfg, self.store.champion_for(session_date)),
+                                 self.db, synthetic)
+        except Exception:              # extra research must never cost the weekly cycle its main results
+            log.exception("candidate indicator test failed")
+            return None
+
+    def train_horizons(self, data: pd.DataFrame, win: Dict[str, List[date]], feats: List[str], synthetic: bool = False) -> Dict[str, Any]:
+        """Retrain one model per extra horizon and measure each horizon's walk-forward skill."""
+        from . import horizons as hz
+        out: Dict[str, Any] = {"trained": [], "skipped": []}
+        try:
+            data = hz.with_daily_returns(self.md, data)
+        except Exception as e:
+            log.warning("longer horizons skipped: %s", e)
+        for name in hz.available(data):
+            try:
+                m = hz.train(data, win, self.cfg, name, feats)
+                if m is not None:
+                    self.horizons.save(m)
+                out["trained" if m is not None else "skipped"].append(name)
+            except Exception:
+                log.exception("horizon %s could not be trained", name)
+                out["skipped"].append(name)
+        if self.cfg.research.horizon_study_enabled:
+            try:
+                st = hz.study(data[~data["date"].isin(set(win["holdout"]))], {"current inputs": feats}, self.cfg.research,
+                              ["logistic", "tree"], self.cfg.backtest.embargo_sessions, self.db, synthetic)
+                out["study"] = st.get("run_id")
+                out["direction_skill"] = sorted({r["horizon"] for r in st["rows"] if r["verdict"] == "direction skill"})
+            except Exception:
+                log.exception("horizon study failed")
+        return out
 
     def evaluate_outcomes(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """Score matured predictions and run the champion's prospective health check (auto-rollback)."""
@@ -548,6 +605,11 @@ class Pipeline:
             opt = {"error": 1}
         stats = outcomes.evaluate(self.db, self.md, self.cfg, now)
         stats["options"] = opt
+        try:
+            from . import horizons as hz
+            stats["horizons"] = hz.evaluate(self.db, self.md, self.cfg, now)
+        except Exception:
+            log.exception("horizon outcome scoring failed")
         rc = self.cfg.research
         nxt = now.astimezone(ET).date() + timedelta(days=1)
         champ_v = self.store.champion_version_for(nxt) if self.store.has_registry() else None
@@ -666,7 +728,7 @@ class Pipeline:
         ctx = self._journal_ctx.pop(report["report_id"], {})
         try:
             journal.record(self.db, report, ctx.get("features"), ctx.get("cols") or [], ctx.get("contrib"),
-                           ctx.get("shadow"), self.cfg.research.horizon, ctx.get("assumptions"))
+                           ctx.get("shadow"), self.cfg.research.horizon, ctx.get("assumptions"), ctx.get("horizons"))
             if ctx.get("ranked") is not None:
                 journal.record_funnel(self.db, report["report_id"], report["session_date"], ctx["ranked"],
                                       [r["ticker"] for r in report["rows"]], ctx.get("universe"))
@@ -896,9 +958,17 @@ class Pipeline:
                                       "p_range": round(float(p[i, 2]), 4), "expected_move_pct": round(float(em[i]) * 100, 3)})
                     shadow.append({"version": ch.version, "rows": srows})
                     contrib[ch.version] = ch.source_contributions(feats_df, sources_for(ch.features))
-            cols = sorted(set(model.features) | {f for ch in shadow for f in (self.store.load(ch["version"]).features)})
+            hz_rows: List[Dict[str, Any]] = []
+            if self.cfg.research.horizons_enabled:
+                try:
+                    from . import horizons as hz
+                    hz_rows = hz.forecast(self.horizons.all_latest(date.fromisoformat(rep["session_date"])), feats_df, rep["rows"])
+                except Exception:
+                    log.exception("horizon forecasts failed")
+            cols = sorted(set(model.features) | {"rv20"} | {f for ch in shadow for f in (self.store.load(ch["version"]).features)}
+                          | {c for c in candidate_columns() if c in feats_df})
             self._journal_ctx[rep["report_id"]] = {"features": feats_df, "cols": cols, "contrib": contrib,
-                                                   "shadow": shadow, "ranked": ranked, "universe": universe_counts,
+                                                   "shadow": shadow, "horizons": hz_rows, "ranked": ranked, "universe": universe_counts,
                                                    "assumptions": {"market_regime": regimes.label(
                                                                        *(float(top.iloc[0][c]) if len(top) and c in top else None
                                                                          for c in ("mkt_ret20", "mkt_rv20"))),

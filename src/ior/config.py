@@ -186,6 +186,12 @@ class ResearchConfig:
     reuse_dataset: bool = True
     dataset_full_refresh_days: int = 28
     dataset_overlap_sessions: int = 3
+    # Candidate indicators (technical.py) are measured each week and enter a challenger only if they help.
+    prior_session_bars: bool = True            # also read the previous session's 5-minute bars for the ranked names
+    admission_enabled: bool = True
+    # Other forecast horizons: recorded and scored, never published as CALL or PUT.
+    horizons_enabled: bool = True
+    horizon_study_enabled: bool = True
     # Champion / challenger promotion
     challengers_enabled: bool = True
     require_shadow_sessions: int = 3           # matured shadow predictions (sessions) before a challenger can win

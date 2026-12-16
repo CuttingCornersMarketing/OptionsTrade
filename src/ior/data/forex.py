@@ -19,7 +19,9 @@ from ..safety import ProviderUnavailable, ReadOnlyHttp
 from .base import FX_COLS, Fetched, empty
 
 MAX_BARS = 5000
-WINDOW = timedelta(days=200)   # 200 days x 24h = 4,800 hourly bars max (fewer, since FX closes on weekends)
+# 205 days x 24h = 4,920 hourly bars max (fewer, since FX closes on weekends). The live report's ~400 days then fit in
+# two windows, so its 4 pairs need 8 requests: exactly one minute's allowance, with no waiting.
+WINDOW = timedelta(days=205)
 
 
 class TwelveDataFx:
@@ -34,6 +36,7 @@ class TwelveDataFx:
         self.http = http or ReadOnlyHttp(headers={"Authorization": f"apikey {key.reveal()}"} if key else {},
                                          rate_per_minute=rate_per_minute, transport=transport, sleep=sleep)
         self.sleep = sleep
+        self._waits = 1
 
     @staticmethod
     def windows(start: datetime, end: datetime) -> List[tuple]:
@@ -50,7 +53,14 @@ class TwelveDataFx:
                   "start_date": a.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
                   "end_date": b.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")}
         for attempt in range(3):
-            js = self.http.get(self.URL, params)
+            try:
+                js = self.http.get(self.URL, params)
+            except ProviderUnavailable as e:
+                if "HTTP 429" not in str(e) or self._waits <= 0:
+                    raise
+                self._waits -= 1                 # the per-minute limit outlasted the short retries
+                self.sleep(61)
+                continue
             if js.get("status") == "ok":
                 v = pd.DataFrame(js.get("values", []))
                 if v.empty:
@@ -72,6 +82,9 @@ class TwelveDataFx:
         if not self.configured:
             return Fetched(empty(FX_COLS), Provenance("twelvedata", "fx_bars_1h", "rest", None, utcnow(), SourceStatus.UNAVAILABLE, "no API key"))
         frames, failed = [], {}
+        # One extra minute at most for the short live download, so the report is not held up; long training
+        # downloads make many more requests and can afford to wait.
+        self._waits = 1 if len(self.windows(start, end)) <= 3 else 10
         for p in pairs:
             parts = []
             try:

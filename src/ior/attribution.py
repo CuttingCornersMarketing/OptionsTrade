@@ -197,6 +197,56 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
     return out
 
 
+def run_admission(data: pd.DataFrame, feats: List[str], candidates: Dict[str, List[str]], rc, embargo: int = 1,
+                  kind: str = "logistic", db: Optional[Database] = None, synthetic: bool = False, seed: int = 0) -> Dict[str, Any]:
+    """Does adding a candidate source to the current inputs improve out-of-sample forecasts?
+
+    Same folds, loss and corrections as run_ablation, in the other direction (add one source in). Also tests all
+    candidates together, which shows whether piling them in helps or only adds noise. `data` must exclude the holdout."""
+    kind = "logistic" if kind == "champion" else kind
+    data = data[data["label"].isin(CLASSES)]
+    feats = list(feats)
+    cand = {s: [c for c in cols if c in data and c not in feats] for s, cols in candidates.items()}
+    n_active = {s: days_with_data(data, cols) for s, cols in cand.items()}
+    tests = {s: c for s, c in cand.items() if c and n_active[s] >= rc.attribution_min_train_sessions}
+    if len(tests) > 1:
+        tests["all_candidates"] = [c for cols in tests.values() for c in cols]
+    days = sorted(data["date"].unique())
+    delta: Dict[str, Dict[Any, float]] = {s: {} for s in tests}
+    folds_up = {s: 0 for s in tests}
+    folds = purged_folds(days, rc.attribution_folds, rc.attribution_min_train_sessions, embargo) if tests else []
+    for tr_days, te_days in folds:
+        tr, te = data[data["date"].isin(set(tr_days))], data[data["date"].isin(set(te_days))]
+        y, d = encode(te["label"]), te["date"].to_numpy()
+        base = per_day_log_loss(_fit_calibrated(kind, tr, feats, embargo, seed).predict_proba(te), y, d)
+        for s, cols in tests.items():
+            plus = per_day_log_loss(_fit_calibrated(kind, tr, feats + cols, embargo, seed).predict_proba(te), y, d)
+            g = {k: base[k] - plus[k] for k in base}
+            delta[s].update(g)
+            folds_up[s] += int(np.mean(list(g.values())) > 0)
+    b = {s: block_bootstrap_mean([v[k] for k in sorted(v)], rc.attribution_bootstrap, rc.attribution_block_days, seed,
+                                 rc.attribution_alpha) for s, v in delta.items()}
+    up, dn = holm({s: x["p_gt0"] for s, x in b.items()}), holm({s: x["p_lt0"] for s, x in b.items()})
+    res: Dict[str, Any] = {}
+    for s in list(cand) + [x for x in tests if x not in cand]:
+        x = b.get(s)
+        verdict = "not_measurable" if x is None else "helps" if up[s] < rc.attribution_alpha and x["lo"] > 0 else \
+            "hurts" if dn[s] < rc.attribution_alpha and x["hi"] < 0 else "no_evidence"
+        res[s] = {"label": "All candidates together" if s == "all_candidates" else source_label(s), "features": tests.get(s, cand.get(s, [])),
+                  "verdict": verdict, "gain": x["mean"] if x else 0.0, "ci95": [x["lo"], x["hi"]] if x else [0.0, 0.0],
+                  "p_holm": up[s] if x else 1.0, "folds_positive": folds_up.get(s, 0), "folds": len(folds) if x else 0}
+    out = {"kind": "admission", "model_kind": kind, "base_features": len(feats), "data_window": [str(days[0]), str(days[-1])],
+           "n_rows": int(len(data)), "n_days": len(days), "synthetic": synthetic, "sources": res,
+           "admitted": sorted(s for s, r in res.items() if r["verdict"] == "helps" and s != "all_candidates")}
+    if db is not None:
+        out["run_id"] = f"adm-{utcnow().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        db.conn.execute("INSERT INTO source_attribution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (out["run_id"], utcnow().isoformat(), "admission", json.dumps(out["data_window"]),
+                         hashlib.sha1(json.dumps([kind, feats, tests]).encode()).hexdigest()[:16], data_hash(data, feats), kind,
+                         out["n_rows"], out["n_days"], json.dumps(out, default=str), int(synthetic)))
+    return out
+
+
 def prospective(db: Database, role: str = "champion", min_days: int = 20, store: bool = False,
                 n_boot: int = 1000) -> Dict[str, Any]:
     """Forward skill of each source's pushes on journaled predictions with matured outcomes.

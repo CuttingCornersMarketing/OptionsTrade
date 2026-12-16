@@ -53,7 +53,7 @@ def _news(row: Dict[str, Any]) -> Dict[str, Any]:
 def record(db: Database, report: Dict[str, Any], features: Optional[pd.DataFrame], feature_cols: List[str],
            contributions: Optional[Dict[str, List[Dict[str, float]]]] = None,
            shadow: Optional[List[Dict[str, Any]]] = None, horizon: str = "session_open_to_close",
-           assumptions: Optional[Dict[str, Any]] = None) -> int:
+           assumptions: Optional[Dict[str, Any]] = None, horizons: Optional[List[Dict[str, Any]]] = None) -> int:
     """Journal every row of a published premarket report (CALL, PUT and NO TRADE), plus challenger shadow rows.
 
     features: DataFrame aligned with report["rows"] (same order), holding the model's input columns.
@@ -68,7 +68,7 @@ def record(db: Database, report: Dict[str, Any], features: Optional[pd.DataFrame
     base_assume = {"label_rule": "UP/DOWN if |open->close| >= min_abs_return and closes stay on one side of VWAP",
                    **(assumptions or {})}
 
-    def _insert(c, role, version, r, feats, contrib, cls, dsig, pu, pdn, prg, emove):
+    def _insert(c, role, version, r, feats, contrib, cls, dsig, pu, pdn, prg, emove, horizon=horizon):
         payload = {
             "report_id": report["report_id"], "session_date": report["session_date"], "kind": report["kind"],
             "role": role, "horizon": horizon, "ticker": r["ticker"], "classification": cls,
@@ -107,6 +107,12 @@ def record(db: Database, report: Dict[str, Any], features: Optional[pd.DataFrame
                 n += _insert(c, "challenger", sh["version"], r, feats, sc[j] if j < len(sc) else {},
                              s["classification"], s["direction_signal"], s["p_up"], s["p_down"], s["p_range"],
                              s.get("expected_move_pct"))
+        for hz in horizons or []:
+            for j, s in enumerate(hz["rows"]):
+                i, r = by_ticker[s["ticker"]]
+                n += _insert(c, "horizon", hz["version"], r, feat_records[i] if feat_records else {}, hz["contrib"][j],
+                             s["classification"], s["direction_signal"], s["p_up"], s["p_down"], s["p_range"],
+                             s["expected_move_pct"], horizon=hz["horizon"])
     return n
 
 

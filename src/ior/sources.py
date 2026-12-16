@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Dict, List
 
 from .features import FEATURE_GROUPS, STRATEGY_FEATURES
+from .technical import CANDIDATE_LABELS, CANDIDATES
 
 BASE_SOURCES: Dict[str, List[str]] = {
     "momentum": ["ret_1d", "ret_5d", "ret_20d", "dist_hi20", "dist_lo20"],
@@ -32,6 +33,7 @@ def all_sources() -> Dict[str, List[str]]:
     out = {k: list(v) for k, v in BASE_SOURCES.items()}
     for name, cols in STRATEGY_FEATURES.items():
         out[f"strategy:{name}"] = list(cols)
+    out.update({k: list(v) for k, v in CANDIDATES.items()})
     return out
 
 
@@ -50,7 +52,7 @@ def sources_for(features: List[str]) -> Dict[str, List[str]]:
 def label(source: str) -> str:
     if source.startswith("strategy:"):
         return "Strategy: " + source.split(":", 1)[1]
-    return SOURCE_LABELS.get(source, source)
+    return SOURCE_LABELS.get(source) or CANDIDATE_LABELS.get(source, source)
 
 
 def drop_sources(features: List[str], drop: List[str]) -> List[str]:

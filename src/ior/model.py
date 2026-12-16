@@ -86,6 +86,7 @@ class FittedModel:
     train_start: str = ""
     train_end: str = ""
     source_weights: Optional[Dict[str, float]] = None    # set only for source-weighted ensembles
+    horizon: Optional[str] = None                        # None = the published open-to-close forecast
 
     @property
     def version(self) -> str:
@@ -93,6 +94,8 @@ class FittedModel:
                  round(self.temperature, 4), self.min_prob, self.min_margin]
         if self.source_weights:
             parts.append(sorted(self.source_weights.items()))
+        if self.horizon:
+            parts.append(self.horizon)
         h = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:8]
         return f"{self.kind}-{self.train_end}-{h}"
 

@@ -14,6 +14,7 @@ import pandas as pd
 from .attribution import latest_runs, prospective
 from .audit import audit
 from .db import Database
+from .horizons import TITLES
 from .metrics import compare_roles, summarize
 from .option_history import iv_rank
 from .option_history import summary as opt_summary
@@ -167,6 +168,57 @@ def metrics_section(db: Database) -> str:
     return "".join(out)
 
 
+def candidates_section(db: Database) -> str:
+    out = ["<h2 id='indicators'>Candidate indicators</h2>",
+           "<p class='muted'>New technical indicators are tested before any model may use them: each group is added to the current "
+           "inputs, and <b>gain</b> is how much out-of-sample log loss improves. Only groups that pass enter a challenger, which must "
+           "then beat the published model. Adding everything at once shows whether piling in indicators helps or adds noise.</p>"]
+    runs = latest_runs(db, "admission", 1)
+    if not runs:
+        return "".join(out) + "<p class='muted'>Not tested yet. The test runs with the weekly retrain.</p>"
+    r = runs[0]["results"]
+    items = sorted(r["sources"].values(), key=lambda v: -v["gain"])
+    scale = max([abs(v["gain"]) for v in items] + [1e-9])
+    body = "".join(f"<tr><td>{E(v['label'])}</td><td class='v-{E(v['verdict'])}'>{E(v['verdict'].replace('_', ' '))}</td><td>{_bar(v['gain'], scale)}</td>"
+                   f"<td>{v['gain']:+.5f}</td><td>[{v['ci95'][0]:+.5f}, {v['ci95'][1]:+.5f}]</td><td>{v['p_holm']:.3f}</td>"
+                   f"<td>{v['folds_positive']}/{v['folds']}</td></tr>" for v in items)
+    out.append(f"<p>{E(' to '.join(r['data_window']))}, {E(r['model_kind'])} model. Passed: {E(', '.join(r['admitted']) or 'none')}.</p>"
+               "<table><thead><tr><th>Group</th><th>Verdict</th><th></th><th>Gain</th><th>95% CI</th><th>p (helps, Holm)</th><th>Folds +</th></tr></thead>"
+               f"<tbody>{body}</tbody></table>")
+    return "".join(out)
+
+
+def horizons_section(db: Database) -> str:
+    out = ["<h2 id='horizons'>Forecast horizons</h2>",
+           "<p class='muted'>Is any horizon more predictable than another? Each has its own model and is compared with always forecasting "
+           "that horizon's usual mix of outcomes. Skill above zero is better. <b>Direction</b> skill counts only telling up from down; "
+           "'move size only' means the model can tell which stocks will move but not which way. These forecasts are recorded and scored, but not "
+           "published as CALL or PUT.</p>"]
+    runs = latest_runs(db, "horizon_study", 1)
+    if runs:
+        r = runs[0]["results"]
+        out.append("<h3>Backtest, days the models never trained on</h3>" + _table(
+            [{"horizon": x["title"], "inputs": x["inputs"], "model": x["model"], "test days": x["test_days"], "skill": f"{x['skill']:+.5f}",
+              "95% CI": f"[{x['ci95'][0]:+.5f}, {x['ci95'][1]:+.5f}]", "direction": f"{x['direction_skill']:+.5f}",
+              "direction 95% CI": f"[{x['direction_ci95'][0]:+.5f}, {x['direction_ci95'][1]:+.5f}]",
+              "p (direction, Holm)": f"{x['direction_p_holm']:.3f}", "verdict": x["verdict"]}
+             for x in r["rows"]], ["horizon", "inputs", "model", "test days", "skill", "95% CI", "direction", "direction 95% CI",
+                           "p (direction, Holm)", "verdict"]))
+    else:
+        out.append("<p class='muted'>Not measured yet. It runs with the weekly retrain.</p>")
+    df = joined(db, "horizon")
+    if len(df):
+        rows = []
+        for h, g in df.groupby("horizon"):
+            m = summarize(g)
+            p = m.get("probability", {})
+            rows.append({"horizon": TITLES.get(h, h), "recorded": m["n_predictions"], "scored": m["outcomes"]["matured"],
+                         "waiting": m["outcomes"]["pending"], "days scored": m.get("n_matured_sessions", 0),
+                         "log loss": f"{p['log_loss']:.4f}" if p else "\u2013", "equal guess": f"{p['baseline_uniform_log_loss']:.4f}" if p else "\u2013"})
+        out.append("<h3>Recorded forecasts</h3>" + _table(rows, list(rows[0].keys())))
+    return "".join(out)
+
+
 def _regime_rows(d: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [{"regime": k, "days": v["days"], "skill": f"{v['skill']:+.4f}", "95% CI": f"[{v['ci95'][0]:+.4f}, {v['ci95'][1]:+.4f}]",
              "reading": v["status"]} for k, v in sorted(d.items(), key=lambda kv: -kv[1]["days"])]
@@ -234,7 +286,8 @@ def models_section(db: Database) -> str:
     for e in ev:
         d = json.loads(e["detail"] or "{}")
         why = d.get("reason") or d.get("note") or ", ".join(f"{k}={v}" for k, v in (d.get("rules") or {}).items()) or \
-            (f"sources: {d.get('sources')}" + (f", dropped {', '.join(d.get('dropped', []))}" if d.get("dropped") else ""))
+            (f"sources: {d.get('sources')}" + (f", dropped {', '.join(d.get('dropped', []))}" if d.get("dropped") else "")
+             + (f", added {', '.join(source_label(s) for s in d['added'])}" if d.get("added") else ""))
         if d.get("weights"):
             why += " (" + ", ".join(f"{source_label(s)} {w:.2f}" for s, w in sorted(d["weights"].items(), key=lambda kv: -kv[1])) + ")"
         rows.append({"when": e["created_at"][:16], "event": e["event"].replace("_", " "), "model": e["version"],
@@ -312,7 +365,6 @@ NOT_BUILT = [
     "Global news NLP, company relationship graph and event studies",
     "Options flow, and option results for past dates (both need paid data; collection of new quotes has started)",
     "Fundamentals, short interest and macro releases",
-    "Multiple prediction horizons (15 minutes to 10 days); today only open-to-close is predicted",
     "Strategy lab with automated hyperparameter search",
 ]
 
@@ -323,7 +375,7 @@ def page(db: Database) -> str:
              ("Outcomes evaluated", ov["outcomes_matured"]), ("Outcomes missing data", ov["outcomes_missing"]),
              ("Candidates recorded", ov["candidates_recorded"]), ("Attribution runs", ov["attribution_runs"])]
     lc = ov["last_research_cycle"]
-    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("performance", "Performance"),
+    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("indicators", "Indicators"), ("horizons", "Horizons"), ("performance", "Performance"),
                      ("regimes", "Regimes"), ("options", "Options"), ("audit", "Auditor"),
                      ("models", "Models"), ("history", "History"), ("missed", "Missed"), ("funnel", "Funnel"), ("health", "Data health")])
     body = (
@@ -333,7 +385,7 @@ def page(db: Database) -> str:
         f"<p>Champion: <b>{E(ov['champion'] or 'none registered yet (legacy model in use)')}</b>. "
         f"Challengers in shadow: {E(', '.join(ov['challengers']) or 'none')}. "
         f"Last research cycle: {E(str(lc['session_date']) + ' ' + lc['status'] if lc else 'never')}.</p>"
-        + sources_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
+        + sources_section(db) + candidates_section(db) + horizons_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
         + funnel_section(db) + health_section(db)
         + "<h2>Not built yet</h2><ul>" + "".join(f"<li>{E(x)}</li>" for x in NOT_BUILT) + "</ul>"
         "<p class='muted'>See docs/UPGRADE_PLAN.md for the plan and what each needs.</p>"
