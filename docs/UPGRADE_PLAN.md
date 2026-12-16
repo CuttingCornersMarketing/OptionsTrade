@@ -85,12 +85,20 @@ viewer ──► /lab  Research Lab: journal, outcomes, metrics vs baselines, so
 4. **Uncertainty.** Contributions are averaged per test day and resampled with a moving-block bootstrap over days,
    giving a confidence interval. Holm's correction controls false discoveries across sources.
 5. **Verdict and influence.** `helps` (interval above zero after correction), `hurts` (interval below zero),
-   `no evidence`. The influence weight shrinks toward zero as evidence weakens. A challenger model is trained with the
-   unhelpful sources removed, and it only replaces the champion if it passes the promotion rules.
+   `no evidence`, or `not measurable` when a source has real data on fewer than
+   252 days (a data gap, not a finding; Alpaca's free news, for example, starts on 2026-04-29).
+   The influence weight shrinks toward zero as evidence weakens. Sources are measured on the same model type as the
+   published model (`attribution_model="champion"`).
+   Influence never edits the published model. It is applied by training challengers: one without the sources that hurt,
+   and a source-weighted ensemble in which a source with weight 0.3 is an input to 30% of the members. Each must pass
+   the promotion rules, with wider confidence intervals when several challengers are compared at once.
 6. **Prospective check.** Each journaled prediction stores how much each source pushed it toward up or down. As
    outcomes mature, the platform measures whether each source's pushes were right, on predictions made before the
    outcome was known. Backtest evidence and forward evidence are reported separately.
-7. **History.** Every run is stored with its data window and configuration hash, so trends in a source's value are
+7. **Training history.** The weekly retrain reuses the saved labelled sessions and downloads only new ones. It rebuilds
+   the last 3 saved sessions and compares them first; a mismatch, a change to settings, feature code or CSV inputs, or a
+   last full download over 28 days old triggers a full rebuild. Sessions that have not closed are never labelled.
+8. **History.** Every run is stored with its data window and configuration hash, so trends in a source's value are
    visible and identical experiments on identical data are not repeated.
 
 ## 5. Required APIs and subscriptions

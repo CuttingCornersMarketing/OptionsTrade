@@ -204,7 +204,9 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
         panel[c] = 0.0
     panel["_ts_news"] = pd.NaT
     if with_news:
-        nf = md.news(syms, datetime.combine(first - timedelta(days=2), time(0), UTC), max(cutoffs.values()))
+        # Novelty looks back 7 days before the cutoff, so a short run must fetch that much too or its scores would differ
+        # from the ones the model was trained on.
+        nf = md.news(syms, datetime.combine(first - timedelta(days=8), time(0), UTC), max(cutoffs.values()))
         res.provenance.append(nf.prov)
         items: List[NewsItem] = dedupe(nf.data) if nf.prov.status != SourceStatus.UNAVAILABLE else []
         by_sym: Dict[str, List[NewsItem]] = {}

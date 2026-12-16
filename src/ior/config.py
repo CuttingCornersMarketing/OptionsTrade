@@ -157,13 +157,21 @@ class ResearchConfig:
     holdout_sessions: int = 20
     # Source attribution (leave-one-source-out on purged walk-forward folds)
     attribution_enabled: bool = True
-    attribution_model: str = "logistic"        # logistic | tree (tree is ~10x slower)
+    attribution_model: str = "champion"        # champion (same type as the published model) | logistic | tree
     attribution_folds: int = 5
     attribution_min_train_sessions: int = 252
     attribution_bootstrap: int = 2000
     attribution_block_days: int = 5
     attribution_alpha: float = 0.05
     prune_no_evidence: bool = False            # pruned challenger drops only sources that hurt, unless True
+    weighted_challenger: bool = True           # also train a challenger that applies the influence weights
+    weighted_members: int = 10                 # ensemble size; weights are applied in steps of 1/members
+    weighted_floor: float = 0.1                # weakest weight for a source that has not been shown to hurt
+    # Training history reuse: the weekly retrain downloads only new sessions, after checking that rebuilt sessions
+    # still match the saved ones. Any mismatch, settings change or old file means a full rebuild.
+    reuse_dataset: bool = True
+    dataset_full_refresh_days: int = 28
+    dataset_overlap_sessions: int = 3
     # Champion / challenger promotion
     challengers_enabled: bool = True
     require_shadow_sessions: int = 3           # matured shadow predictions (sessions) before a challenger can win

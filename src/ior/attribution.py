@@ -10,7 +10,11 @@ Backtest ablation (out-of-sample):
   * Daily contributions from all folds are pooled (folds test disjoint days), resampled with a moving-block
     bootstrap over days, and adjusted for testing many sources at once (Holm).
   * Verdicts: helps / hurts / no_evidence. evidence_score is the bootstrap confidence that the source helps (0-1);
-    influence is evidence_score scaled so unhelpful sources get little or none.
+    influence is evidence_score scaled so unhelpful sources get little or none. The weekly retrain turns influence
+    into a source-weighted challenger (see source_weights); it never edits the published model.
+  * A source with real data on fewer days than one training window (e.g. no earnings calendar configured, or a news
+    feed that only goes back a few months) is `not_measurable`. That is a data gap, not a finding about the source,
+    and it is left out of the multiple-testing family.
 
 Prospective check (forward, no hindsight): every journaled prediction stores how much each source pushed it toward
 UP or DOWN. Once outcomes mature, a source's pushes are scored against what happened. This is reported separately
@@ -79,15 +83,26 @@ def data_hash(data: pd.DataFrame, feats: List[str]) -> str:
     return h.hexdigest()[:16]
 
 
+def days_with_data(data: pd.DataFrame, cols: List[str]) -> int:
+    """Days on which any of the columns departs from its usual (most common) value, i.e. the source said something."""
+    active = pd.Series(False, index=data.index)
+    for c in cols:
+        if c in data and data[c].notna().any():
+            active |= data[c].notna() & (data[c] != data[c].mode().iloc[0])
+    return int(data.loc[active, "date"].nunique())
+
+
 def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: int = 1, kind: Optional[str] = None,
                  db: Optional[Database] = None, synthetic: bool = False, seed: int = 0,
                  max_train: Optional[int] = None) -> Dict[str, Any]:
     """Leave-one-source-out ablation on purged walk-forward folds. `data` must NOT include the locked holdout."""
     kind = kind or cfg_research.attribution_model
+    if kind == "champion":        # callers resolve this with pipeline.attribution_kind; alone, use the fast baseline
+        kind = "logistic"
     data = data.dropna(subset=["label"]).copy()
     data = data[data["label"].isin(CLASSES)]
     srcs = sources_for(feats)
-    cfg_blob = {"kind": kind, "folds": cfg_research.attribution_folds, "min_train": cfg_research.attribution_min_train_sessions,
+    cfg_blob = {"method": 2, "kind": kind, "folds": cfg_research.attribution_folds, "min_train": cfg_research.attribution_min_train_sessions,
                 "embargo": embargo, "boot": cfg_research.attribution_bootstrap, "block": cfg_research.attribution_block_days,
                 "alpha": cfg_research.attribution_alpha, "sources": srcs, "max_train": max_train, "seed": seed}
     chash = hashlib.sha1(json.dumps(cfg_blob, sort_keys=True).encode()).hexdigest()[:16]
@@ -102,6 +117,8 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
     days = sorted(data["date"].unique())
     folds = purged_folds(days, cfg_research.attribution_folds, cfg_research.attribution_min_train_sessions,
                          embargo, max_train)
+    n_active = {s: days_with_data(data, cols) for s, cols in srcs.items()}
+    no_data = {s for s, n in n_active.items() if n < cfg_research.attribution_min_train_sessions}
     deltas: Dict[str, Dict[Any, float]] = {s: {} for s in srcs}
     fold_means: Dict[str, List[float]] = {s: [] for s in srcs}
     full_daily: Dict[Any, float] = {}
@@ -116,7 +133,7 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
         full_daily.update(base)
         for s, cols in srcs.items():
             keep = [f for f in feats if f not in set(cols)]
-            if not keep:
+            if not keep or s in no_data:
                 continue
             m = _fit_calibrated(kind, tr, keep, embargo, seed)
             dl = per_day_log_loss(m.predict_proba(te), y, te["date"].to_numpy())
@@ -126,13 +143,15 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
     boots = {s: block_bootstrap_mean([deltas[s][k] for k in sorted(deltas[s])], cfg_research.attribution_bootstrap,
                                      cfg_research.attribution_block_days, seed, cfg_research.attribution_alpha)
              for s in srcs}
-    p_help = holm({s: b["p_gt0"] for s, b in boots.items()})
-    p_hurt = holm({s: b["p_lt0"] for s, b in boots.items()})
+    p_help = {**{s: 1.0 for s in srcs}, **holm({s: b["p_gt0"] for s, b in boots.items() if s not in no_data})}
+    p_hurt = {**{s: 1.0 for s in srcs}, **holm({s: b["p_lt0"] for s, b in boots.items() if s not in no_data})}
     a = cfg_research.attribution_alpha
     results = {}
     for s in srcs:
         b = boots[s]
-        if b["n"] == 0:
+        if s in no_data:
+            verdict = "not_measurable"
+        elif b["n"] == 0:
             verdict = "not_tested"
         elif p_help[s] < a and b["lo"] > 0:
             verdict = "helps"
@@ -142,8 +161,10 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
             verdict = "no_evidence"
         ev = float(1 - b["p_gt0"]) if b["n"] else 0.0
         results[s] = {"label": source_label(s), "features": srcs[s], "verdict": verdict,
-                      "mean_logloss_gain": b["mean"], "ci95": [b["lo"], b["hi"]],
+                      "mean_logloss_gain": b["mean"] if b["n"] else 0.0,
+                      "ci95": [b["lo"], b["hi"]] if b["n"] else [0.0, 0.0],
                       "p_helps_holm": p_help[s], "p_hurts_holm": p_hurt[s], "test_days": b["n"],
+                      "days_with_data": n_active[s],
                       "folds_positive": int(sum(1 for v in fold_means[s] if v > 0)), "folds": len(fold_means[s]),
                       "evidence_score": round(ev, 3)}
     top = max([r["evidence_score"] for r in results.values()] + [1e-9])
@@ -157,7 +178,7 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
         "full_model_test_logloss": float(np.mean(list(full_daily.values()))) if full_daily else None,
         "uniform_logloss": float(np.log(3)), "synthetic": synthetic, "sources": results,
         "summary": {v: sorted(s for s, r in results.items() if r["verdict"] == v)
-                    for v in ("helps", "no_evidence", "hurts", "not_tested")},
+                    for v in ("helps", "no_evidence", "hurts", "not_measurable", "not_tested")},
     }
     if db is not None:
         run_id = f"abl-{utcnow().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
@@ -228,3 +249,15 @@ def pruned_sources(result: Dict[str, Any], prune_no_evidence: bool = False) -> L
         if r["verdict"] == "hurts" or (prune_no_evidence and r["verdict"] == "no_evidence"):
             drop.append(s)
     return sorted(drop)
+
+
+def source_weights(result: Dict[str, Any], floor: float = 0.1) -> Dict[str, float]:
+    """Influence turned into training weights for the source-weighted challenger (0..1, strongest source = 1).
+    Sources shown to hurt get 0. Others never drop below `floor`: weak evidence lowers a source's weight but does not
+    remove it, so it can still be measured. Sources that could not be measured get the floor: untested is not a reason
+    for influence. Returns {} when there is nothing to base weights on."""
+    src = result.get("sources") or {}
+    top = max([r["influence"] for r in src.values()] + [0.0])
+    if top <= 0:
+        return {}
+    return {s: 0.0 if r["verdict"] == "hurts" else round(max(floor, r["influence"] / top), 3) for s, r in src.items()}

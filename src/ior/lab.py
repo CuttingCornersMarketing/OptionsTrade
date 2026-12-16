@@ -15,6 +15,7 @@ from .attribution import latest_runs, prospective
 from .db import Database
 from .metrics import compare_roles, summarize
 from .outcomes import joined
+from .sources import label as source_label
 
 E = html.escape
 
@@ -81,7 +82,9 @@ def sources_section(db: Database) -> str:
            "<p class='muted'>Leave-one-source-out on purged walk-forward folds: <b>gain</b> is how much worse the "
            "out-of-sample log loss gets when the source is removed (positive = the source helps). Intervals come "
            "from a block bootstrap over trading days; p-values are Holm-corrected across sources. "
-           "Influence is how much weight the evidence supports (0 to 1).</p>"]
+           "Influence is how much weight the evidence supports (0 to 1). It does not change the published model: the "
+           "weekly retrain trains a challenger that uses these weights, and it must pass the promotion rules first. "
+           "<b>Not measurable</b> means too few days in the saved history have real data for this source.</p>"]
     if not runs:
         out.append("<p class='muted'>No attribution run yet. It runs with the weekly retrain (Saturday), "
                    "or on demand with <code>ior source-attribution</code>.</p>")
@@ -98,9 +101,9 @@ def sources_section(db: Database) -> str:
             f"<tr><td>{E(v['label'])}</td><td class='v-{E(v['verdict'])}'>{E(v['verdict'].replace('_', ' '))}</td>"
             f"<td>{_bar(v['mean_logloss_gain'], scale)}</td><td>{v['mean_logloss_gain']:+.5f}</td>"
             f"<td>[{v['ci95'][0]:+.5f}, {v['ci95'][1]:+.5f}]</td><td>{v['p_helps_holm']:.3f}</td>"
-            f"<td>{v['folds_positive']}/{v['folds']}</td><td>{v['influence']:.2f}</td></tr>" for _, v in items)
+            f"<td>{v['folds_positive']}/{v['folds']}</td><td>{v['influence']:.2f}</td><td>{v.get('days_with_data', '–')}</td></tr>" for _, v in items)
         out.append("<table><thead><tr><th>Source</th><th>Verdict</th><th></th><th>Gain</th><th>95% CI</th>"
-                   f"<th>p (helps, Holm)</th><th>Folds +</th><th>Influence</th></tr></thead><tbody>{rows}</tbody></table>")
+                   f"<th>p (helps, Holm)</th><th>Folds +</th><th>Influence</th><th>Days with data</th></tr></thead><tbody>{rows}</tbody></table>")
         if len(runs) > 1:
             hist = []
             for run in runs:
@@ -167,6 +170,8 @@ def models_section(db: Database) -> str:
         d = json.loads(e["detail"] or "{}")
         why = d.get("reason") or d.get("note") or ", ".join(f"{k}={v}" for k, v in (d.get("rules") or {}).items()) or \
             (f"sources: {d.get('sources')}" + (f", dropped {', '.join(d.get('dropped', []))}" if d.get("dropped") else ""))
+        if d.get("weights"):
+            why += " (" + ", ".join(f"{source_label(s)} {w:.2f}" for s, w in sorted(d["weights"].items(), key=lambda kv: -kv[1])) + ")"
         rows.append({"when": e["created_at"][:16], "event": e["event"].replace("_", " "), "model": e["version"],
                      "from session": e["effective_from"] or "–", "detail": why})
     out = ["<h2 id='models'>Champion and challengers</h2>",

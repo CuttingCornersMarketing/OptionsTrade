@@ -1,6 +1,8 @@
 """Overnight workflow: ingest -> features -> rank -> forecast -> news -> options -> report -> publish."""
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import logging
 import uuid
@@ -12,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from . import strategies as strat_mod
-from .calendar import ET, UTC, prev_trading_day, session, trading_days
+from .calendar import ET, UTC, is_trading_day, next_trading_day, prev_trading_day, session, trading_days
 from .config import Settings
 from .db import Database, DuplicatePublication
 from .features import all_feature_columns, cutoff_for
@@ -185,26 +187,157 @@ def training_windows(cfg: Settings, before: date) -> Dict[str, List[date]]:
     return {"all": days, "train": tr, "validation": val, "holdout": ho}
 
 
-def build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple[pd.DataFrame, Dict[str, List[date]]]:
-    """Point-in-time features and outcome labels for every session in the training windows."""
-    win = training_windows(cfg, before)
-    pr = build_panel(md, fxsrc, win["all"], cfg)
+def research_asof(now: datetime) -> date:
+    """First session that has not finished at `now`. Training data may only use sessions before it."""
+    d = now.astimezone(ET).date()
+    if is_trading_day(d) and now >= session(d).close_utc + DATA_SETTLE:
+        return next_trading_day(d)
+    return d if is_trading_day(d) else next_trading_day(d)
+
+
+DATA_SETTLE = timedelta(minutes=45)      # wait this long after a close before its bars count as final
+
+
+def _build_days(md, fxsrc, cfg: Settings, days: List[date]) -> Tuple[pd.DataFrame, List[date]]:
+    """Labelled rows for `days`, plus the days on which the news or FX feed was down (not safe to reuse)."""
+    open_days = [d for d in days if session(d).close_utc > utcnow()]
+    if open_days:
+        raise ValueError(f"session {open_days[0]} has not closed yet; its outcome labels would be wrong")
+    pr = build_panel(md, fxsrc, days, cfg)
     if pr.panel.empty:
         crit = [w.replace("CRITICAL: ", "", 1) for w in pr.warnings if w.startswith("CRITICAL")]
         raise RuntimeError("training data unavailable: " + ("; ".join(crit) or "empty feature panel"))
     ranked = screen_and_rank(pr.panel, md, cfg)
     data = attach_labels(md, ranked[ranked["ineligible_reason"] == ""], cfg).dropna(subset=["label"])
+    degraded = [d for d in days if SourceStatus.UNAVAILABLE in (pr.news_status.get(d), pr.fx_status.get(d))]
+    return data, degraded
+
+
+def build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple[pd.DataFrame, Dict[str, List[date]]]:
+    """Point-in-time features and outcome labels for every session in the training windows (full download)."""
+    win = training_windows(cfg, before)
+    data, _ = _build_days(md, fxsrc, cfg, win["all"])
     return data, win
 
 
-def cache_dataset(cfg: Settings, data: pd.DataFrame, win: Dict[str, List[date]], keep: int = 4) -> Optional[str]:
-    """Keep the labelled dataset so attribution and studies can rerun without re-downloading two hours of bars."""
+def dataset_fingerprint(md, cfg: Settings) -> str:
+    """Changes whenever saved rows would no longer match freshly built ones: data settings, feature code, CSV inputs."""
+    src = Path(__file__).parent
+    files = [src / n for n in ("panel.py", "features.py", "labels.py", "news.py")]
+    files += sorted((src / "strategies").glob("*.py")) + sorted((src / "data").glob("*.py"))
+    csv_dir = getattr(md, "csv_dir", None)
+    files += sorted(Path(csv_dir).glob("*.csv")) if csv_dir else []
+    c = cfg.to_dict()
+    h = hashlib.sha1(json.dumps({
+        "mode": cfg.data_mode, "feed": getattr(md, "stock_feed", md.name), "fx_pairs": cfg.fx_pairs,
+        "universe": c["universe"], "labels": c["labels"], "strategies": c["strategies"],
+        "publish_minutes": cfg.schedule.publish_minutes_before_open,
+        "label_code": inspect.getsource(attach_labels)}, sort_keys=True, default=str).encode())
+    for f in files:
+        h.update(f.name.encode() + f.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def overlap_agreement(old: pd.DataFrame, new: pd.DataFrame, feats: List[str]) -> Dict[str, Any]:
+    """Compare saved rows with the same sessions built again: same names, same labels, same feature values?"""
+    key = ["symbol", "date"]
+    m = old.merge(new, on=key, how="inner", suffixes=("_old", "_new"))
+    union = len(old) + len(new) - len(m)
+    if not len(m):
+        return {"rows": 0, "names": 0.0, "labels": 0.0, "features": {}, "worst_feature": None, "worst": 0.0}
+    agree = {}
+    for f in feats:
+        a, b = m[f + "_old"].astype(float).to_numpy(), m[f + "_new"].astype(float).to_numpy()
+        tol = 1e-6 + 0.01 * np.maximum(np.abs(a), np.abs(b))
+        agree[f] = float(((np.abs(a - b) <= tol) | (np.isnan(a) & np.isnan(b))).mean())
+    worst = min(agree, key=agree.get)
+    return {"rows": int(len(m)), "names": len(m) / union, "labels": float((m["label_old"] == m["label_new"]).mean()),
+            "features": agree, "worst_feature": worst, "worst": agree[worst]}
+
+
+OVERLAP_MIN = {"names": 0.95, "labels": 0.98, "worst": 0.95}
+
+
+def _reusable(blob: Optional[Dict[str, Any]], win: Dict[str, List[date]], fingerprint: str,
+              cfg: Settings) -> Tuple[List[date], str]:
+    """Saved sessions that can be reused for this window, or ([], reason) when a full rebuild is needed."""
+    rc = cfg.research
+    if not rc.reuse_dataset:
+        return [], "reuse is turned off"
+    if not blob:
+        return [], "no saved history"
+    if blob.get("fingerprint") != fingerprint:
+        return [], "settings, feature code or input files changed since the history was saved"
+    if utcnow() - pd.Timestamp(blob["full_built_at"]).to_pydatetime() > timedelta(days=rc.dataset_full_refresh_days):
+        return [], f"last full download is more than {rc.dataset_full_refresh_days} days old"
+    built = pd.Timestamp(blob["built_at"]).to_pydatetime()
+    saved = {date.fromisoformat(x) for x in blob["windows"]["all"]}
+    recent = set(win["all"][-10:])                       # outages older than this are kept rather than re-downloaded
+    bad = {date.fromisoformat(x) for x in blob.get("degraded", [])} & recent
+    keep = [d for d in win["all"] if d in saved and d not in bad and session(d).close_utc + DATA_SETTLE <= built]
+    if len(keep) <= rc.dataset_overlap_sessions:
+        return [], "saved history does not cover this window"
+    if [d for d in win["all"] if d not in keep and d < keep[-1] and d not in recent]:
+        return [], "saved history has gaps"
+    return keep, ""
+
+
+def load_or_build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple[pd.DataFrame, Dict[str, List[date]], Dict[str, Any]]:
+    """Training data for sessions before `before`, downloading only what the saved history lacks.
+
+    The last few saved sessions are always rebuilt and compared with the saved rows. If they disagree, the saved
+    history is not trusted and everything is downloaded again. The result is saved for the next run."""
+    win = training_windows(cfg, before)
+    fp = dataset_fingerprint(md, cfg)
+    feats = all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
+    try:
+        blob = load_cached_dataset(cfg)
+    except Exception as e:
+        log.warning("saved training history is unreadable (%s)", type(e).__name__)
+        blob = None
+    keep, why = _reusable(blob, win, fp, cfg)
+    started = utcnow()
+    if keep:
+        k = cfg.research.dataset_overlap_sessions
+        overlap = keep[-k:] if k else []
+        old = blob["data"][blob["data"]["date"].isin(set(keep))]
+        todo = [d for d in win["all"] if d not in set(keep)] + overlap
+        fresh, degraded = _build_days(md, fxsrc, cfg, sorted(todo)) if todo else (old.iloc[0:0], [])
+        agr = overlap_agreement(old[old["date"].isin(set(overlap))], fresh[fresh["date"].isin(set(overlap))], feats) if k else None
+        if agr is None or all(agr[m] >= v for m, v in OVERLAP_MIN.items()):
+            data = pd.concat([old[~old["date"].isin(set(todo))], fresh], ignore_index=True)
+            data = data.sort_values(["date", "symbol"], kind="stable").reset_index(drop=True)
+            info = {"mode": "incremental", "reused_sessions": len(keep) - len(overlap), "built_sessions": len(todo),
+                    "overlap_check": {x: agr[x] for x in ("rows", "names", "labels", "worst_feature", "worst")} if agr else None}
+            older = [x for x in blob.get("degraded", []) if date.fromisoformat(x) not in set(todo)]
+            cache_dataset(cfg, data, win, fingerprint=fp, built_at=started, full_built_at=blob["full_built_at"],
+                          degraded=older + [str(d) for d in degraded])
+            log.info("training history: reused %d sessions, built %d; overlap check %s", info["reused_sessions"],
+                     info["built_sessions"], info["overlap_check"])
+            return data, win, info
+        why = (f"saved sessions no longer match freshly built ones (names {agr['names']:.1%}, labels {agr['labels']:.1%}, "
+               f"{agr['worst_feature']} {agr['worst']:.1%})")
+    log.info("training history: full download (%s)", why)
+    started = utcnow()
+    data, degraded = _build_days(md, fxsrc, cfg, win["all"])
+    cache_dataset(cfg, data, win, fingerprint=fp, built_at=started, full_built_at=started, degraded=[str(d) for d in degraded])
+    return data, win, {"mode": "full", "reason": why, "reused_sessions": 0, "built_sessions": len(win["all"])}
+
+
+def cache_dataset(cfg: Settings, data: pd.DataFrame, win: Dict[str, List[date]], keep: int = 4, fingerprint: str = "",
+                  built_at: Optional[datetime] = None, full_built_at: Any = None,
+                  degraded: Optional[List[str]] = None) -> Optional[str]:
+    """Save the labelled dataset for reuse. Written to a temporary file first so a crash cannot leave a torn file."""
     try:
         d = Path(cfg.db_path).parent / "datasets"
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"dataset-{win['all'][-1]}.pkl.gz"
+        built_at = built_at or utcnow()
+        tmp = d / f".{path.name}.tmp"
         pd.to_pickle({"data": data, "windows": {k: [str(x) for x in v] for k, v in win.items()},
-                      "synthetic": cfg.data_mode == "fixtures"}, path, compression="gzip")
+                      "synthetic": cfg.data_mode == "fixtures", "fingerprint": fingerprint, "built_at": str(built_at),
+                      "full_built_at": str(full_built_at or built_at), "degraded": list(degraded or [])}, tmp, compression="gzip")
+        tmp.replace(path)
         for old in sorted(d.glob("dataset-*.pkl.gz"))[:-keep]:
             old.unlink()
         return str(path)
@@ -219,16 +352,23 @@ def load_cached_dataset(cfg: Settings, path: Optional[str] = None) -> Optional[D
     return pd.read_pickle(p, compression="gzip") if p and p.exists() else None
 
 
+def attribution_kind(cfg: Settings, champion: Optional[FittedModel]) -> str:
+    """Model type to measure sources on: the published model's own type unless the config names one."""
+    k = cfg.research.attribution_model
+    return (champion.kind if champion is not None else "logistic") if k == "champion" else k
+
+
 def train_model(md, fxsrc, cfg: Settings, before: date, store: Optional[ModelStore] = None,
                 features: Optional[List[str]] = None, prepared: Optional[Tuple[pd.DataFrame, Dict[str, List[date]]]] = None,
-                note: str = "") -> FittedModel:
+                note: str = "", source_weights: Optional[Dict[str, float]] = None) -> FittedModel:
     """Fit on the train window, calibrate and tune thresholds on the validation window, and score the locked
     holdout for the record. Uses only sessions that END before `before` (no same-day data)."""
     data, win = prepared if prepared is not None else build_training_data(md, fxsrc, cfg, before)
     tr = data[data["date"].isin(win["train"])]
     val = data[data["date"].isin(win["validation"])]
     feats = features or all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
-    m, rep = train_select(tr, val, feats, cfg.signals, cfg.model_kind)
+    m, rep = train_select(tr, val, feats, cfg.signals, cfg.model_kind, source_weights=source_weights,
+                          n_members=cfg.research.weighted_members)
     m.metrics["val_end"] = str(win["validation"][-1])
     m.metrics["data_end"] = str(win["all"][-1])
     m.metrics["holdout_window"] = json.dumps([str(win["holdout"][0]), str(win["holdout"][-1])]) if win["holdout"] else ""
@@ -302,11 +442,13 @@ class Pipeline:
 
     def retrain(self, session_date: date, now: Optional[datetime] = None) -> Dict[str, Any]:
         """Weekly research cycle for the next session `session_date`:
-        1. build the labelled dataset once (cached under var/datasets);
-        2. measure each research source's out-of-sample contribution (never using the locked holdout);
+        1. update the saved labelled dataset with the new sessions (full rebuild if it cannot be trusted);
+        2. measure each research source's out-of-sample contribution on the published model's own type (never using
+           the locked holdout);
         3. compare last week's shadow challengers with the champion on the locked holdout and promote only if every
            predeclared rule passes;
-        4. train new challengers (all sources, and one without the sources that hurt) to run in shadow next week.
+        4. train new challengers to run in shadow next week: all sources, one without the sources that hurt, and one
+           that gives each source influence in proportion to its evidence.
         Idempotent per session_date; on failure the champion stays in use."""
         from . import attribution as attr_mod
         from . import promotion
@@ -319,8 +461,7 @@ class Pipeline:
         if cp.get("done"):
             return cp
         try:
-            data, win = build_training_data(self.md, self.fx, self.cfg, session_date)
-            cache_dataset(self.cfg, data, win)
+            data, win, ds_info = load_or_build_training_data(self.md, self.fx, self.cfg, session_date)
             feats = all_feature_columns(list(strat_mod.build(self.cfg.strategies).keys()))
             self.store.ensure_baseline(session_date)
             synthetic = self.cfg.data_mode == "fixtures"
@@ -329,8 +470,9 @@ class Pipeline:
             if rc.attribution_enabled:
                 pre = data[~data["date"].isin(set(win["holdout"]))]
                 try:
-                    attr = attr_mod.run_ablation(pre, feats, rc, embargo=self.cfg.backtest.embargo_sessions, db=self.db,
-                                                 synthetic=synthetic)
+                    attr = attr_mod.run_ablation(pre, feats, rc, embargo=self.cfg.backtest.embargo_sessions,
+                                                 kind=attribution_kind(self.cfg, self.store.champion_for(session_date)),
+                                                 db=self.db, synthetic=synthetic)
                 except ValueError as e:      # not enough history for the requested folds
                     log.warning("source attribution skipped: %s", e)
                 try:
@@ -362,9 +504,17 @@ class Pipeline:
                                        prepared=(data, win), note="pruned: " + ", ".join(drop))
                     if m_pr.version != m_all.version:
                         new.append((m_pr, {"sources": "pruned", "dropped": drop}))
+                weights = attr_mod.source_weights(attr, rc.weighted_floor) if attr and rc.weighted_challenger else {}
+                if len(set(weights.values())) > 1:
+                    try:
+                        m_w = train_model(self.md, self.fx, self.cfg, session_date, self.store, features=feats,
+                                          prepared=(data, win), note="source-weighted", source_weights=weights)
+                        new.append((m_w, {"sources": "weighted", "weights": weights}))
+                    except Exception:      # an extra candidate must never cost the weekly cycle its other results
+                        log.exception("source-weighted challenger failed")
             for m, info in new:
                 self.store.add_event(m.version, "registered_challenger", str(session_date),
-                                     {**info, "attribution_run": (attr or {}).get("run_id"), "data_end": m.metrics.get("data_end")})
+                                     {**info, "attribution_run": (attr or {}).get("run_id") or (attr or {}).get("reused_run"), "data_end": m.metrics.get("data_end")})
             if self.store.champion_version_for(session_date) is None and new:
                 self.store.add_event(new[0][0].version, "promoted", str(session_date),
                                      {"reason": "bootstrap: no champion existed"})
@@ -376,7 +526,7 @@ class Pipeline:
                   "promoted": [d["version"] for d in decisions if d["promote"]],
                   "rejected": [d["version"] for d in decisions if not d["promote"]],
                   "attribution_run": (attr or {}).get("run_id"),
-                  "attribution_summary": (attr or {}).get("summary")}
+                  "attribution_summary": (attr or {}).get("summary"), "dataset": ds_info}
             self.db.checkpoint_job(job, str(session_date), cp)
             self.db.finish_job(job, str(session_date), True)
             log.info("research cycle for %s: champion %s, new challengers %s, promoted %s", session_date,

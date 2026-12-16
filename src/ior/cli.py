@@ -14,6 +14,7 @@ from pathlib import Path
 from .calendar import CT, ET, UTC, fmt_et_ct, next_session_after
 from .config import load_settings
 from .db import Database
+from .provenance import utcnow
 from .safety import SECRET_ENV_NAMES, install_log_redaction
 
 
@@ -87,7 +88,7 @@ def _opening_range_study(cfg, args) -> int:
 def _research_cmd(cfg, args) -> int:
     import json as _json
     from .data import make_sources
-    from .pipeline import Pipeline, build_training_data, cache_dataset, load_cached_dataset
+    from .pipeline import Pipeline, attribution_kind, load_cached_dataset, load_or_build_training_data, research_asof
     db = Database(cfg.db_path)
     if args.cmd == "research-metrics":
         from .metrics import summarize
@@ -121,31 +122,31 @@ def _research_cmd(cfg, args) -> int:
         print(_json.dumps(attribution.prospective(db, "champion", store=True), indent=1, default=str))
         return 0
     if args.dataset == "build":
-        from datetime import date as _d, timedelta as _td
-        data, win = build_training_data(md, fx, cfg, _d.today() + _td(days=1))
-        cache_dataset(cfg, data, win)
+        data, win, info = load_or_build_training_data(md, fx, cfg, research_asof(utcnow()))
+        print("training history:", _json.dumps(info))
         blob = {"data": data, "windows": {k: [str(x) for x in v] for k, v in win.items()},
                 "synthetic": cfg.data_mode == "fixtures"}
     else:
         blob = load_cached_dataset(cfg, None if args.dataset == "latest" else args.dataset)
     if blob is None:
         print("no cached dataset yet; it is saved by the weekly retrain, or run with --dataset build "
-              "(downloads ~3.5 years of bars, about 2 hours on the free feed)")
+              "(the first download of ~3.5 years of bars takes about 2 hours on the free feed)")
         return 1
     data = blob["data"]
     ho = set(pd.to_datetime(blob["windows"].get("holdout", [])).date)
     pre = data[~data["date"].isin(ho)]
     feats = all_feature_columns(list(strat_mod.build(cfg.strategies).keys()))
-    res = attribution.run_ablation(pre, feats, cfg.research, cfg.backtest.embargo_sessions, args.model, db=db,
+    res = attribution.run_ablation(pre, feats, cfg.research, cfg.backtest.embargo_sessions,
+                                   args.model or attribution_kind(cfg, pipe.store.champion_for(research_asof(utcnow()))), db=db,
                                    synthetic=bool(blob.get("synthetic")))
     if res.get("synthetic"):
         print("NOTE: synthetic fixture data -- this tests the software, it is not evidence about markets")
     print(f"window {res['data_window']}  rows {res['n_rows']}  days {res['n_days']}  model {res['model_kind']}"
           + (f"  (reused run {res['reused_run']})" if res.get("reused_run") else ""))
-    print(f"{'source':32s} {'verdict':12s} {'gain':>9s} {'95% CI':>22s} {'p(holm)':>8s} {'folds+':>7s} {'influence':>9s}")
+    print(f"{'source':32s} {'verdict':12s} {'gain':>9s} {'95% CI':>22s} {'p(holm)':>8s} {'folds+':>7s} {'influence':>9s} {'days':>5s}")
     for s, r in sorted(res["sources"].items(), key=lambda kv: -kv[1]["mean_logloss_gain"]):
         print(f"{r['label']:32s} {r['verdict']:12s} {r['mean_logloss_gain']:+9.5f} "
-              f"[{r['ci95'][0]:+.5f}, {r['ci95'][1]:+.5f}] {r['p_helps_holm']:8.3f} {r['folds_positive']:>3d}/{r['folds']:<3d} {r['influence']:9.2f}")
+              f"[{r['ci95'][0]:+.5f}, {r['ci95'][1]:+.5f}] {r['p_helps_holm']:8.3f} {r['folds_positive']:>3d}/{r['folds']:<3d} {r['influence']:9.2f} {r.get('days_with_data', 0):5d}")
     return 0
 
 
@@ -163,7 +164,7 @@ def main(argv=None) -> int:
     rm.add_argument("--role", default="champion")
     sa = sub.add_parser("source-attribution", help="measure which research sources improve out-of-sample forecasts")
     sa.add_argument("--dataset", default="latest", help="cached dataset path, 'latest', or 'build' to download one")
-    sa.add_argument("--model", default=None, help="logistic | tree (default from config)")
+    sa.add_argument("--model", default=None, help="logistic | tree (default: same type as the published model)")
     sa.add_argument("--prospective", action="store_true", help="forward check on journaled predictions instead")
     md_ = sub.add_parser("models", help="champion/challenger registry")
     md_.add_argument("action", choices=["list", "rollback"])

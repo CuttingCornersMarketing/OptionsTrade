@@ -12,6 +12,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
+import ior.pipeline as pl
 from ior import attribution, journal, outcomes, promotion
 from ior.api import create_app
 from ior.calendar import ET, UTC, session
@@ -19,7 +20,7 @@ from ior.config import ResearchConfig
 from ior.data.base import Fetched
 from ior.db import Database
 from ior.metrics import summarize
-from ior.model import fit
+from ior.model import assign_members, fit
 from ior.pipeline import Pipeline
 from ior.safety import AUDIT_LOG
 from ior.scheduler import Runner
@@ -252,3 +253,138 @@ def test_research_lab_page_and_json(pipe, published, world, cfg):
     assert c.get("/lab/overview").json()["predictions_journaled"] == len(published["rows"])
     assert c.post("/lab").status_code in (404, 405)                            # read-only
     assert not [a for a in AUDIT_LOG if a.method != "GET" and a.allowed]       # refused attempts by safety tests are fine
+
+
+# ------------------------------------------------------------------ source-weighted challenger
+def test_members_follow_weights():
+    srcs = {"a": ["x"], "b": ["y"], "c": ["z"], "d": ["w"]}
+    g = assign_members(srcs, {"a": 1.0, "b": 0.3, "c": 0.0, "d": 0.01}, 10)
+    n = {s: sum(s in m for m in g) for s in srcs}
+    assert n == {"a": 10, "b": 3, "c": 0, "d": 1}             # zero removes; any positive weight keeps one member
+    assert g == assign_members(srcs, {"a": 1.0, "b": 0.3, "c": 0.0, "d": 0.01}, 10)
+    with pytest.raises(ValueError):
+        assign_members({"a": ["x"]}, {"a": 0.0}, 10)
+
+
+@pytest.mark.parametrize("kind", ["logistic", "tree"])
+def test_source_weights_really_change_the_forecast(kind, tmp_path):
+    data, feats = _constructed(n_days=200)
+    plain = fit(kind, data, feats)
+    w = {s: 1.0 for s in all_sources()}
+    low = fit(kind, data, feats, source_weights={**w, "momentum": 0.2}, n_members=5)
+    off = fit(kind, data, feats, source_weights={**w, "momentum": 0.0}, n_members=5)
+    push = {}
+    for name, m in (("plain", plain), ("low", low), ("off", off)):
+        p = m.predict_proba(data)
+        assert p.shape == (len(data), 3) and np.allclose(p.sum(axis=1), 1)
+        push[name] = np.mean([abs(c["momentum"]) for c in m.source_contributions(data.head(300), sources_for(feats))])
+    assert push["off"] == 0.0
+    assert 0 < push["low"] < 0.5 * push["plain"]
+    assert len({plain.version, low.version, off.version}) == 3
+    low.save(str(tmp_path / "m.pkl"))
+    assert np.allclose(type(low).load(str(tmp_path / "m.pkl")).predict_proba(data), low.predict_proba(data))
+
+
+def test_influence_becomes_weights_and_constant_sources_are_not_judged():
+    data, feats = _constructed()
+    data["earn_today"] = data["earn_prev_amc"] = 0.0
+    early = data["date"] < date(2022, 11, 1)                      # a feed that starts late in the history
+    data.loc[early, ["news_score", "news_abs", "news_count"]] = 0.0
+    rc = ResearchConfig(attribution_folds=4, attribution_min_train_sessions=180, attribution_bootstrap=400)
+    r = attribution.run_ablation(data, feats, rc)
+    assert r["sources"]["earnings_calendar"]["verdict"] == "not_measurable"
+    assert r["sources"]["news"]["verdict"] == "not_measurable" and 0 < r["sources"]["news"]["days_with_data"] < 180
+    json.dumps(r, allow_nan=False)
+    w = attribution.source_weights(r)
+    assert w["momentum"] == 1.0 and w["earnings_calendar"] == w["news"] == 0.1
+    for s, v in w.items():
+        if s != "momentum":
+            assert v == 0.0 if r["sources"][s]["verdict"] == "hurts" else 0.1 <= v < 0.6
+    r["sources"]["news"]["verdict"] = "hurts"
+    assert attribution.source_weights(r)["news"] == 0.0
+
+
+def test_attribution_uses_the_published_models_type(cfg):
+    data, feats = _constructed(n_days=60)
+    tree = fit("tree", data, feats)
+    assert pl.attribution_kind(cfg, tree) == "tree" and pl.attribution_kind(cfg, None) == "logistic"
+    cfg.research.attribution_model = "logistic"
+    assert pl.attribution_kind(cfg, tree) == "logistic"
+
+
+def test_retrain_registers_a_weighted_challenger(pipe, cfg):
+    cfg.research.attribution_min_train_sessions, cfg.research.attribution_bootstrap = 80, 200
+    cfg.research.weighted_members = 4
+    champ = pipe.champion_or_bootstrap(date(2024, 6, 10))
+    cp = pipe.retrain(date(2024, 6, 17))
+    regs = [json.loads(e["detail"]) for e in pipe.store.events() if e["event"] == "registered_challenger"]
+    w = next(d for d in regs if d["sources"] == "weighted")
+    assert w["weights"] and w["attribution_run"]
+    assert cp["champion"] == champ.version                       # registered, not published
+    ms = [m for m in pipe.store.challengers_for(date(2024, 6, 17)) if m.source_weights]
+    assert len(ms) == 1 and attribution.latest_runs(pipe.db)[0]["results"]["model_kind"] == champ.kind
+
+
+# ------------------------------------------------------------------ training history reuse
+def _spy(monkeypatch):
+    calls = []
+    real = pl.build_panel
+    monkeypatch.setattr(pl, "build_panel", lambda md, fx, days, cfg, **k: (calls.append(list(days)), real(md, fx, days, cfg, **k))[1])
+    return calls
+
+
+def test_history_is_reused_and_matches_a_full_build(world, cfg, monkeypatch):
+    calls = _spy(monkeypatch)
+    a, b = date(2024, 6, 10), date(2024, 6, 17)
+    _, w1, i1 = pl.load_or_build_training_data(world, world, cfg, a)
+    data, w2, i2 = pl.load_or_build_training_data(world, world, cfg, b)
+    assert i1["mode"] == "full" and i2["mode"] == "incremental"
+    assert calls[1] == w2["all"][-8:]                             # 5 new sessions + 3 rebuilt for the check
+    full, _ = pl.build_training_data(world, world, cfg, b)
+    assert not data.duplicated(["date", "symbol"]).any() and set(data["date"]) == set(full["date"])
+    # Names tied on volatility score at the cutoff can swap between any two builds, so membership is not exactly equal.
+    agr = pl.overlap_agreement(data, full, pl.all_feature_columns(["ict", "fvg", "ifvg", "ema_stack", "tema", "fractals"]))
+    assert agr["names"] > 0.995 and agr["labels"] == 1.0 and agr["worst"] > 0.99
+
+
+def test_history_is_rebuilt_when_it_cannot_be_trusted(world, cfg, monkeypatch):
+    a, b = date(2024, 6, 10), date(2024, 6, 17)
+    pl.load_or_build_training_data(world, world, cfg, a)
+    path = next((pl.Path(cfg.db_path).parent / "datasets").glob("*.gz"))
+    good = pd.read_pickle(path, compression="gzip")
+
+    def outcome(**change):
+        for p in path.parent.glob("*.gz"):
+            p.unlink()
+        pd.to_pickle({**good, **change}, path, compression="gzip")
+        return pl.load_or_build_training_data(world, world, cfg, b)[2]
+
+    wrong = good["data"].copy()
+    wrong["ret_5d"] = wrong["ret_5d"] * 1.5                       # saved values that no longer match the source
+    assert "no longer match" in outcome(data=wrong)["reason"]
+    assert "changed" in outcome(fingerprint="")["reason"]
+    assert "days old" in outcome(full_built_at="2020-01-01T00:00:00+00:00")["reason"]
+    last = session(date.fromisoformat(good["windows"]["all"][-1]))
+    info = outcome(built_at=str(last.close_utc - timedelta(hours=1)))   # saved before its last session closed
+    assert info["mode"] == "incremental" and info["built_sessions"] == 9
+    cfg.labels.min_abs_return = 0.01
+    assert "changed" in outcome()["reason"]
+
+
+def test_unfinished_session_is_never_labelled(world, cfg, monkeypatch):
+    s = session(date(2024, 6, 14))
+    assert pl.research_asof(s.close_utc - timedelta(hours=1)) == date(2024, 6, 14)     # today not usable yet
+    assert pl.research_asof(s.close_utc + timedelta(hours=1)) == date(2024, 6, 17)
+    assert pl.research_asof(datetime(2024, 6, 15, 12, tzinfo=UTC)) == date(2024, 6, 17)
+    monkeypatch.setattr(pl, "utcnow", lambda: s.close_utc - timedelta(hours=1))
+    with pytest.raises(ValueError, match="has not closed"):
+        pl.build_training_data(world, world, cfg, date(2024, 6, 17))
+
+
+def test_short_runs_fetch_the_full_news_history_that_scoring_uses(world, cfg, monkeypatch):
+    starts = []
+    real = type(world).news
+    monkeypatch.setattr(type(world), "news", lambda self, syms, a, b: (starts.append(a), real(self, syms, a, b))[1])
+    d = date(2024, 6, 11)
+    pl.build_panel(world, world, [d], cfg)
+    assert starts[0] <= pl.cutoff_for(d) - timedelta(days=7)

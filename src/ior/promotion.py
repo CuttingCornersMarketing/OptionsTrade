@@ -59,7 +59,9 @@ def decide_promotion(champion: Optional[FittedModel], challengers: List[FittedMo
         metrics["champion"] = {k: v for k, v in champ_s.items() if k != "daily"}
         common = sorted(set(s["daily"]) & set(champ_s["daily"])) if s else []
         diff = [s["daily"][d] - champ_s["daily"][d] for d in common]
-        b = block_bootstrap_mean(diff, rc.attribution_bootstrap, rc.attribution_block_days)
+        # Several challengers get several chances to look better by luck: widen the interval to compensate (Bonferroni).
+        b = block_bootstrap_mean(diff, rc.attribution_bootstrap, rc.attribution_block_days, alpha=0.05 / len(challengers))
+        metrics["challengers_compared"] = len(challengers)
         metrics["logloss_diff_daily"] = b
         age = (session_date - date.fromisoformat(_data_end(champion)[:10])).days
         metrics["champion_age_days"] = age

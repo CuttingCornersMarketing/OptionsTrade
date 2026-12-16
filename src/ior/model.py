@@ -19,6 +19,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
 from .labels import CLASSES, DOWN, RANGE, UP
+from .sources import sources_for
 
 
 def _softmax(z: np.ndarray) -> np.ndarray:
@@ -36,6 +37,40 @@ def brier(p: np.ndarray, y: np.ndarray) -> float:
     return float(np.mean(np.sum((p - oh) ** 2, axis=1)))
 
 
+class SourceWeightedEstimator:
+    """Ensemble in which each research source is seen by a share of the members equal to its weight.
+
+    Tree models have no feature weights, and rescaling logistic inputs is undone by larger coefficients, so influence
+    is applied through membership: a source with weight 0.3 is an input to 30% of the members. The others are fitted
+    without it, and predictions are averaged. Weight 0 removes the source; any positive weight keeps at least one
+    member, so its contribution can still be measured on later predictions."""
+
+    def __init__(self, members: List[Tuple[List[int], object]], membership: Dict[str, int]):
+        self.members = members              # (column indexes, fitted estimator)
+        self.membership = membership        # source -> number of members using it
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        return np.mean([e.predict_proba(X[:, cols]) for cols, e in self.members], axis=0)
+
+
+def assign_members(sources: Dict[str, List[str]], weights: Dict[str, float], n_members: int,
+                   seed: int = 0) -> List[List[str]]:
+    """Which sources each ensemble member may use. Deterministic for a given seed."""
+    rng = np.random.default_rng(seed)
+    members: List[List[str]] = [[] for _ in range(n_members)]
+    for s in sorted(sources):
+        w = float(np.clip(weights.get(s, 1.0), 0.0, 1.0))
+        if w <= 0:
+            continue
+        for i in rng.permutation(n_members)[:max(1, int(round(w * n_members)))]:
+            members[i].append(s)
+    used = [s for s in sorted(sources) if weights.get(s, 1.0) > 0]
+    if not used:
+        raise ValueError("every source has zero weight")
+    top = max(used, key=lambda s: weights.get(s, 1.0))
+    return [m or [top] for m in members]
+
+
 @dataclass
 class FittedModel:
     kind: str
@@ -50,11 +85,15 @@ class FittedModel:
     metrics: Dict[str, float] = field(default_factory=dict)
     train_start: str = ""
     train_end: str = ""
+    source_weights: Optional[Dict[str, float]] = None    # set only for source-weighted ensembles
 
     @property
     def version(self) -> str:
-        h = hashlib.sha1(json.dumps([self.kind, self.features, self.train_start, self.train_end,
-                                     round(self.temperature, 4), self.min_prob, self.min_margin]).encode()).hexdigest()[:8]
+        parts = [self.kind, self.features, self.train_start, self.train_end,
+                 round(self.temperature, 4), self.min_prob, self.min_margin]
+        if self.source_weights:
+            parts.append(sorted(self.source_weights.items()))
+        h = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:8]
         return f"{self.kind}-{self.train_end}-{h}"
 
     def _X(self, df: pd.DataFrame) -> np.ndarray:
@@ -128,23 +167,37 @@ def encode(labels: pd.Series) -> np.ndarray:
     return labels.map({c: i for i, c in enumerate(CLASSES)}).to_numpy()
 
 
-def fit(kind: str, train: pd.DataFrame, features: List[str], seed: int = 0) -> FittedModel:
+def _estimator(kind: str, seed: int):
+    if kind == "logistic":
+        return LogisticRegression(C=0.3, max_iter=2000)
+    if kind == "tree":
+        return HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=120, l2_regularization=1.0,
+                                              min_samples_leaf=200, random_state=seed)
+    raise ValueError(kind)
+
+
+def fit(kind: str, train: pd.DataFrame, features: List[str], seed: int = 0,
+        source_weights: Optional[Dict[str, float]] = None, n_members: int = 10) -> FittedModel:
+    """Fit one model, or a source-weighted ensemble when source_weights (source -> 0..1) is given."""
     y = encode(train["label"])
     Xdf = train.reindex(columns=features).astype(float).replace([np.inf, -np.inf], np.nan)
     med = Xdf.median().fillna(0.0).to_dict()
     X = Xdf.fillna(med).fillna(0.0).to_numpy()
-    if kind == "logistic":
-        sc = StandardScaler().fit(X)
-        est = LogisticRegression(C=0.3, max_iter=2000)
-        est.fit(sc.transform(X), y)
-    elif kind == "tree":
-        sc = None
-        est = HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=120, l2_regularization=1.0,
-                                             min_samples_leaf=200, random_state=seed)
-        est.fit(X, y)
+    sc = StandardScaler().fit(X) if kind == "logistic" else None
+    Z = sc.transform(X) if sc is not None else X
+    if source_weights:
+        srcs = sources_for(features)
+        groups = assign_members(srcs, source_weights, n_members, seed)
+        members = []
+        for i, names in enumerate(groups):
+            cols = sorted(features.index(c) for s in names for c in srcs[s])
+            members.append((cols, _estimator(kind, seed + i).fit(Z[:, cols], y)))
+        est = SourceWeightedEstimator(members, {s: sum(s in g for g in groups) for s in srcs})
     else:
-        raise ValueError(kind)
+        est = _estimator(kind, seed).fit(Z, y)
     m = FittedModel(kind, features, med, sc, est)
+    if source_weights:
+        m.source_weights = {s: round(float(source_weights.get(s, 1.0)), 3) for s in srcs}
     vol = (train["rv20"] / np.sqrt(252)).replace(0, np.nan)
     norm = train["oc_ret"] / vol
     m.class_oc_mean = {c: float(norm[train["label"] == c].mean()) for c in CLASSES}
@@ -199,7 +252,8 @@ def tune_thresholds(m: FittedModel, val: pd.DataFrame, prob_grid: List[float], m
 
 
 def train_select(train: pd.DataFrame, val: pd.DataFrame, features: List[str], cfg_signals, kind: str = "auto",
-                 seed: int = 0) -> Tuple[FittedModel, Dict[str, Dict[str, float]]]:
+                 seed: int = 0, source_weights: Optional[Dict[str, float]] = None,
+                 n_members: int = 10) -> Tuple[FittedModel, Dict[str, Dict[str, float]]]:
     """Fit the baseline (logistic) and the tree model, calibrate both on validation, keep the tree only if
     it beats the baseline's validation log loss. Returns the chosen model and both models' metrics."""
     report: Dict[str, Dict[str, float]] = {}
@@ -207,7 +261,7 @@ def train_select(train: pd.DataFrame, val: pd.DataFrame, features: List[str], cf
     kinds = ["logistic", "tree"] if kind == "auto" else [kind]
     yv = encode(val["label"])
     for k in kinds:
-        m = calibrate(fit(k, train, features, seed), val)
+        m = calibrate(fit(k, train, features, seed, source_weights, n_members), val)
         pv = m.predict_proba(val)
         m.metrics.update({"val_log_loss": log_loss(pv, yv), "val_brier": brier(pv, yv)})
         m = tune_thresholds(m, val, cfg_signals.threshold_grid, cfg_signals.margin_grid, cfg_signals.min_validation_coverage)
