@@ -12,8 +12,11 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 
 from .attribution import latest_runs, prospective
+from .audit import audit
 from .db import Database
 from .metrics import compare_roles, summarize
+from .option_history import iv_rank
+from .option_history import summary as opt_summary
 from .outcomes import joined
 from .sources import label as source_label
 
@@ -94,7 +97,8 @@ def sources_section(db: Database) -> str:
             out.append("<p class='warn'>Latest run used synthetic fixture data: it tests the software only and is not evidence about markets.</p>")
         out.append(f"<p>Run {E(runs[0]['run_id'])} on {E(str(r['data_window']))}: {r['n_rows']:,} rows, {r['n_days']} days, "
                    f"model {E(r['model_kind'])}, full-model test log loss {r['full_model_test_logloss']:.4f} "
-                   f"(uniform guess {r['uniform_logloss']:.4f}).</p>")
+                   f"(always forecasting the usual mix of outcomes: {r.get('usual_mix_logloss') or float('nan'):.4f}; "
+                   f"equal three-way guess: {r['uniform_logloss']:.4f}).</p>")
         items = sorted(r["sources"].items(), key=lambda kv: -kv[1]["mean_logloss_gain"])
         scale = max([abs(v["mean_logloss_gain"]) for _, v in items] + [1e-9])
         rows = "".join(
@@ -161,6 +165,67 @@ def metrics_section(db: Database) -> str:
                 out.append("<h4>Most common error tags</h4>" + _table(
                     [{"tag": k.replace("_", " "), "count": v} for k, v in m["likely_causes"].items()], ["tag", "count"]))
     return "".join(out)
+
+
+def _regime_rows(d: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [{"regime": k, "days": v["days"], "skill": f"{v['skill']:+.4f}", "95% CI": f"[{v['ci95'][0]:+.4f}, {v['ci95'][1]:+.4f}]",
+             "reading": v["status"]} for k, v in sorted(d.items(), key=lambda kv: -kv[1]["days"])]
+
+
+def regime_section(db: Database) -> str:
+    out = ["<h2 id='regimes'>Market regimes</h2>",
+           "<p class='muted'>When does the model add anything? Days are labelled from SPY's 20-day return and volatility, known "
+           "before the open, with fixed thresholds. Skill is how much lower log loss is than the baseline; above zero is better. "
+           "The backtest baseline always forecasts the usual mix of up, down and range days. Published predictions are still "
+           "compared with an equal three-way guess, which is easier to beat.</p>"]
+    runs = [r for r in latest_runs(db, "backtest_ablation", 5) if r["results"].get("by_regime")]
+    if runs:
+        r = runs[0]["results"]
+        out.append(f"<h3>Backtest, days the model never trained on ({E(r['model_kind'])} model)</h3>")
+        out.append(_table(_regime_rows(r["by_regime"]), ["regime", "days", "skill", "95% CI", "reading"]))
+    df = joined(db, "champion")
+    for h, g in df.groupby("horizon") if len(df) else []:
+        br = summarize(g).get("by_regime")
+        if br:
+            out.append("<h3>Published predictions</h3>" + _table(_regime_rows(br), ["regime", "days", "skill", "95% CI", "reading"]))
+    return "".join(out) if len(out) > 2 else "".join(out) + "<p class='muted'>No results yet.</p>"
+
+
+def options_section(db: Database, min_days: int = 60) -> str:
+    s = opt_summary(db)
+    out = ["<h2 id='options'>Options: collected quotes and reference contracts</h2>",
+           "<p class='muted'>Two readings a day, after the open and before the close. A fixed rule picks one call and one put at two "
+           "delta levels for every published name; they are scored as bought at the ask and sold at the bid, after commissions. "
+           "These are hypothetical. The free feed is <b>indicative</b>: delayed, and not the official best bid and ask.</p>",
+           f"<p>{s['days_collected']} day(s) collected, {s['evaluated']} contracts scored, {s['missing']} could not be scored.</p>"]
+    if s["groups"]:
+        out.append(_table([{"contract": g["contract"], "names": g["set"], "scored": g["n"], "days": g["days"], "mean return": f"{g['mean']:+.1f}%",
+                            "median": f"{g['median']:+.1f}%", "gained": f"{g['won']:.0%}",
+                            "95% CI (by day)": f"[{g['ci95'][0]:+.1f}%, {g['ci95'][1]:+.1f}%]" if g["days"] >= 10 else "too few days"}
+                           for g in s["groups"]], ["contract", "names", "scored", "days", "mean return", "median", "gained", "95% CI (by day)"]))
+    if s["missing_reasons"]:
+        out.append(_table([{"reason": k, "contracts": v} for k, v in s["missing_reasons"].items()], ["reason", "contracts"], ["Why not scored", "Contracts"]))
+    last = db.conn.execute("SELECT session_date, slot FROM option_surface_daily ORDER BY session_date DESC, captured_at DESC LIMIT 1").fetchone()
+    if last:
+        rows = []
+        for r in db.conn.execute("SELECT * FROM option_surface_daily WHERE session_date=? AND slot=? ORDER BY iv30 DESC", tuple(last)):
+            k = iv_rank(db, r["ticker"], r["session_date"], min_days)
+            f = lambda v, p=1, m=100: "\u2013" if v is None else f"{v * m:.{p}f}"
+            rows.append({"ticker": r["ticker"], "IV 30d %": f(r["iv30"]), "IV nearest %": f(r["atm_iv"]), "put skew pts": f(r["skew_25d"]),
+                         "implied move %": f(r["implied_move_pct"], 1, 1), "put/call volume": f(r["put_call_volume"], 2, 1),
+                         "put/call OI": f(r["put_call_oi"], 2, 1),
+                         "IV rank": f"{k['rank']:.0f}" if k["rank"] is not None else f"{k['days']}/{k['needed']} days"})
+        out.append(f"<h3>Latest reading ({E(last['session_date'])}, {E(last['slot'])})</h3>" + _table(rows, list(rows[0].keys())))
+        out.append("<p class='muted'>Heavy call or put volume is not a direction signal on its own: hedges and spreads look the same.</p>")
+    return "".join(out)
+
+
+def audit_section(db: Database) -> str:
+    f = audit(db)
+    out = ("<h2 id='audit'>Prediction auditor</h2><p class='muted'>Recurring problems in scored predictions, sorted into data, "
+           "model and plain uncertainty. It proposes experiments and never changes the model itself. A single wrong forecast is not "
+           "counted as a mistake.</p>")
+    return out + (_table(f, list(f[0].keys())) if f else "<p class='muted'>No scored predictions yet.</p>")
 
 
 def models_section(db: Database) -> str:
@@ -245,8 +310,8 @@ def health_section(db: Database) -> str:
 NOT_BUILT = [
     "Live market intelligence and breaking-news monitoring during market hours",
     "Global news NLP, company relationship graph and event studies",
-    "Options flow, IV rank/percentile history and long-option outcome scoring (needs historical option quotes)",
-    "Fundamentals, macro releases and market regime monitor",
+    "Options flow, and option results for past dates (both need paid data; collection of new quotes has started)",
+    "Fundamentals, short interest and macro releases",
     "Multiple prediction horizons (15 minutes to 10 days); today only open-to-close is predicted",
     "Strategy lab with automated hyperparameter search",
 ]
@@ -259,6 +324,7 @@ def page(db: Database) -> str:
              ("Candidates recorded", ov["candidates_recorded"]), ("Attribution runs", ov["attribution_runs"])]
     lc = ov["last_research_cycle"]
     nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("performance", "Performance"),
+                     ("regimes", "Regimes"), ("options", "Options"), ("audit", "Auditor"),
                      ("models", "Models"), ("history", "History"), ("missed", "Missed"), ("funnel", "Funnel"), ("health", "Data health")])
     body = (
         "<h1>AI Research Lab</h1><p class='muted'>Research only: this platform never places orders. "
@@ -267,7 +333,7 @@ def page(db: Database) -> str:
         f"<p>Champion: <b>{E(ov['champion'] or 'none registered yet (legacy model in use)')}</b>. "
         f"Challengers in shadow: {E(', '.join(ov['challengers']) or 'none')}. "
         f"Last research cycle: {E(str(lc['session_date']) + ' ' + lc['status'] if lc else 'never')}.</p>"
-        + sources_section(db) + metrics_section(db) + models_section(db) + history_section(db)
+        + sources_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
         + funnel_section(db) + health_section(db)
         + "<h2>Not built yet</h2><ul>" + "".join(f"<li>{E(x)}</li>" for x in NOT_BUILT) + "</ul>"
         "<p class='muted'>See docs/UPGRADE_PLAN.md for the plan and what each needs.</p>"

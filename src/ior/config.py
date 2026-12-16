@@ -94,6 +94,20 @@ class OptionsConfig:
 
 
 @dataclass
+class OptionHistoryConfig:
+    """Live collection of option quotes and the fixed rule for the reference contracts that are scored."""
+    enabled: bool = True
+    entry_window_minutes: int = 30          # entry reading: from options.entry_minutes_after_open, for this long
+    target_dte: int = 7
+    min_dte: int = 1
+    max_dte: int = 14
+    delta_groups: List[float] = field(default_factory=lambda: [0.50, 0.30])
+    max_delta_gap: float = 0.12
+    max_spread_pct: float = 0.25
+    iv_rank_min_days: int = 60
+
+
+@dataclass
 class OpeningRangeConfig:
     """Opening-range (first N minutes) check used in the post-open update. Report-only by default: it shows
     what each rule reads but changes no signal until `mode` names a rule and `veto_on_conflict` is true,
@@ -200,6 +214,7 @@ class Settings:
     signals: SignalConfig = field(default_factory=SignalConfig)
     strategies: StrategiesConfig = field(default_factory=StrategiesConfig)
     options: OptionsConfig = field(default_factory=OptionsConfig)
+    option_history: OptionHistoryConfig = field(default_factory=OptionHistoryConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     opening_range: OpeningRangeConfig = field(default_factory=OpeningRangeConfig)

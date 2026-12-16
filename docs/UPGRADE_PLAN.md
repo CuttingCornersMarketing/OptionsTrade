@@ -73,6 +73,13 @@ prospective check ─► per-prediction source contributions in the journal, sco
 viewer ──► /lab  Research Lab: journal, outcomes, metrics vs baselines, source contributions, models, data health
 ```
 
+### Measured skill (2026-12-16 backtest, 630 out-of-sample days)
+
+The tree model's log loss was 1.0685. Always forecasting the usual mix of up, down and range days scored 1.0668, and an
+equal three-way guess 1.0986. The difference from the usual mix is -0.0017 (95% CI -0.0080 to +0.0045): **no measurable
+skill**. Earlier comparisons used only the equal guess, which is too easy to beat because range days are common. No market
+regime with enough days showed clear skill either.
+
 ### How the platform decides which sources deserve influence
 
 1. **Sources, not single indicators.** Features are grouped into research sources (momentum, volatility, gap and
@@ -137,18 +144,18 @@ within free rate limits, a few minutes of CPU.
 | 2 Multi-timeframe TA | Existing daily/premarket features and strategies; source-level value now measured. More indicators: next round, admitted only if they pass attribution |
 | 3 News intelligence | Existing Alpaca news with dedupe and point-in-time handling. NLP/graph: not built |
 | 4 Event studies | Not built |
-| 5 Options intelligence | Existing matching and IV check. Flow/IV history: needs data |
+| 5 Options intelligence | Contract matching and IV check, plus **twice-daily quote collection**: IV, skew, term structure, put/call ratios, implied move. IV rank appears after 60 collected days. Options flow needs paid data |
 | 6 Fundamentals/macro | Not built (needs data) |
-| 7 Regimes | Not built |
+| 7 Regimes | **First version:** fixed-threshold SPY trend and volatility labels on every prediction, with skill per regime. Regime-specific models: not built |
 | 8 Ensemble | Existing baseline-vs-tree selection. Component ensemble: not built |
 | 9 Horizons | Single horizon (open to close), now labeled explicitly on every journal row |
 | 10 Decision engine | Existing, plus explicit horizon |
 | 11 Ranking | Existing |
 | 12 Journal | **Built** |
-| 13 Outcomes | **Built for the underlying.** Options: recorded as not evaluable until historical quotes are available |
-| 14 Mistake detection | Partial: outcome records tag likely causes from data (stale data, missing premarket, gap reversal) |
+| 13 Outcomes | **Built.** Underlying, plus hypothetical reference calls and puts (ask in, bid out, after commissions) from collected indicative quotes. Past dates need paid data |
+| 14 Mistake detection | **First version:** auditor separates data problems, model weakness and uncertainty, states the evidence and proposes experiments. It never edits code or models |
 | 15 Strategy lab | Partial: source ablation with experiment history |
-| 16 Continuous learning | Partial: weekly retrain → challenger, never overwrites the champion without testing |
+| 16 Continuous learning | Partial: weekly retrain with incremental data; source-weighted and pruned challengers. Feature drift monitoring: not built |
 | 17 Validation | **Built:** chronological splits, embargo, locked holdout, block bootstrap, Holm correction |
 | 18 Champion/challenger | **Built** with predeclared rules, shadow predictions and rollback |
 | 19 Metrics | **Built (first version)**, with baselines, missing-outcome accounting and intervals |

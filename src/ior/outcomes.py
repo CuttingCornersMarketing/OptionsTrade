@@ -4,9 +4,9 @@ For each journaled prediction whose session has closed, fetch that session's reg
 happened under the same label rule the model was trained on. Outcomes are append-only; a re-evaluation is a new
 revision. A prediction with no usable bars gets status='missing' so it is counted, never silently dropped.
 
-Options: hypothetical long-option returns need the first eligible ASK after issuance and the exit BID. The
-configured free data has no historical option quotes, so option outcomes are recorded as 'not_evaluable' with the
-reason, never estimated from theoretical prices and presented as observed.
+Options: reference calls and puts are scored in option_outcomes from quotes collected during the session
+(option_history.py). Without collected quotes an option outcome is 'not_evaluable' with the reason, never estimated
+from theoretical prices and presented as observed.
 """
 from __future__ import annotations
 
@@ -120,6 +120,10 @@ def evaluate(db: Database, md, cfg, now: Optional[datetime] = None, reevaluate: 
                 opt_status, opt_detail = "no_contract", (snap or {}).get("reason") or "no evaluation contract selected"
             else:
                 opt_status, opt_detail = "not_evaluable", OPTION_NOT_EVALUABLE
+            if j["role"] == "champion" and db.conn.execute(
+                    "SELECT 1 FROM option_outcomes WHERE prediction_id=? AND status='evaluated' LIMIT 1", (j["prediction_id"],)).fetchone():
+                opt_status = "reference_evaluated"
+                opt_detail = "reference call and put scored from collected quotes; see option_outcomes"
             rev = db.conn.execute("SELECT COALESCE(MAX(revision), 0) FROM prediction_outcomes WHERE prediction_id=?",
                                   (j["prediction_id"],)).fetchone()[0] + 1
             rows.append((j["prediction_id"], rev, utcnow().isoformat(), out["status"], out["missing_reason"],

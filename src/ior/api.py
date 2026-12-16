@@ -96,6 +96,16 @@ def create_app(cfg: Optional[Settings] = None, db: Optional[Database] = None) ->
         df = df.drop(columns=["features"]).tail(limit)
         return JSONResponse(content=json.loads(df.to_json(orient="records")))
 
+    @app.get("/lab/options")
+    def lab_options():
+        from .option_history import summary
+        return summary(db)
+
+    @app.get("/lab/audit")
+    def lab_audit():
+        from .audit import audit
+        return audit(db)
+
     @app.get("/lab/models")
     def lab_models():
         return [dict(r) for r in db.conn.execute("SELECT * FROM model_events ORDER BY id")]

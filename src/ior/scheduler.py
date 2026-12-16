@@ -5,6 +5,7 @@ Plan for the session S that follows `now` (weekends/holidays included):
   refresh            every refresh_interval minutes until the build (forex, premarket, earnings, news)
   build_premarket    at the data cutoff (publish - 5 min)
   publish_premarket  exactly publish_minutes_before_open before S's scheduled open (08:30 ET normally)
+  option quotes      open + 15 minutes and close - 15 minutes (see option_history.py)
   post_open          optional, open + N minutes
   retrain            weekly, while the market is closed (default Saturday 9:00 ET onward, through Sunday)
 Jobs are idempotent (jobs table) and publication is unique per (session, kind).
@@ -69,6 +70,16 @@ class Runner:
                 if not self.p.db.publication(str(s.day), "premarket"):
                     # Late start: publish immediately, clearly timestamped by created_at (never back-dated content).
                     return self._publish(s.day, now)
+                slot = self.option_slot_due(s, now)
+                if slot:
+                    try:
+                        self.p.collect_options(s.day, slot, now)
+                        return f"option_quotes_{slot}"
+                    except JobAlreadyRunning:
+                        pass
+                    except Exception:
+                        log.exception("option quote collection (%s) failed", slot)
+                        return f"option_quotes_{slot}_failed"
                 po = s.open_utc + timedelta(minutes=self.cfg.schedule.post_open_update_minutes_after_open)
                 if self.cfg.schedule.post_open_update and now >= po and not self.p.db.publication(str(s.day), "post_open"):
                     try:
@@ -111,6 +122,22 @@ class Runner:
                     self.p.post_close_ingest(j.session_date, now)
                 except JobAlreadyRunning:
                     pass
+        return None
+
+    def option_slot_due(self, s, now: datetime) -> Optional[str]:
+        """Which option reading is due: entry shortly after the open, exit shortly before the close. A missed window
+        is not made up later, because a later quote would not be the price at the rule's time."""
+        h, o = self.cfg.option_history, self.cfg.options
+        if not h.enabled:
+            return None
+        a = s.open_utc + timedelta(minutes=o.entry_minutes_after_open)
+        windows = {"entry": (a, a + timedelta(minutes=h.entry_window_minutes)),
+                   "exit": (s.close_utc - timedelta(minutes=o.exit_minutes_before_close), s.close_utc - timedelta(minutes=1))}
+        for slot, (lo, hi) in windows.items():
+            if lo <= now < hi:
+                row = self.p.db.job_status(f"option_quotes_{slot}", str(s.day))
+                if row is None or (row["status"] == "failed" and row["attempt"] < 3):
+                    return slot
         return None
 
     def outcomes_due(self, now: datetime) -> Optional[date]:

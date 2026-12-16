@@ -77,6 +77,10 @@ def summarize(df: pd.DataFrame, top_ks=(5, 10, 25, 50)) -> Dict[str, Any]:
     }
     daily = (pd.DataFrame({"d": m["session_date"].to_numpy(), "v": ll_rows - LN3}).groupby("d")["v"].mean())
     out["probability"]["vs_uniform_daily_bootstrap"] = block_bootstrap_mean(daily.to_numpy(), n_boot=1000)
+    from .regimes import breakdown
+    reg = {d: json.loads(a or "{}").get("market_regime", "unknown") for d, a in zip(m["session_date"], m["assumptions"])} \
+        if "assumptions" in m else {}
+    out["by_regime"] = breakdown((daily + LN3).to_dict(), reg)
     # Calibration table for the directional probabilities
     bins = [0, .3, .4, .5, .6, 1.0]
     cal = []

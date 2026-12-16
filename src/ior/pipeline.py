@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from . import regimes
 from . import strategies as strat_mod
 from .calendar import ET, UTC, is_trading_day, next_trading_day, prev_trading_day, session, trading_days
 from .config import Settings
@@ -538,9 +539,15 @@ class Pipeline:
 
     def evaluate_outcomes(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """Score matured predictions and run the champion's prospective health check (auto-rollback)."""
-        from . import outcomes, promotion
+        from . import option_history, outcomes, promotion
         now = now or utcnow()
+        try:
+            opt = option_history.evaluate(self.db, self.cfg, now)
+        except Exception:                       # option scoring must not block the underlying outcomes
+            log.exception("option outcome scoring failed")
+            opt = {"error": 1}
         stats = outcomes.evaluate(self.db, self.md, self.cfg, now)
+        stats["options"] = opt
         rc = self.cfg.research
         nxt = now.astimezone(ET).date() + timedelta(days=1)
         champ_v = self.store.champion_version_for(nxt) if self.store.has_registry() else None
@@ -551,6 +558,25 @@ class Pipeline:
                 stats["rolled_back_to"] = prev
                 log.warning("champion %s rolled back to %s: %s", champ_v, prev, why)
         return stats
+
+    def collect_options(self, session_date: date, slot: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Read and store option quotes for today's published names (slot: entry or exit)."""
+        from . import option_history
+        job = f"option_quotes_{slot}"
+        cp = self.db.acquire_job(job, str(session_date))
+        if cp.get("done"):
+            return cp
+        try:
+            st = option_history.collect(self.db, self.md, self.cfg, session_date, slot, now or utcnow())
+            if st["names"] and not st["stored"] and st["unavailable"]:
+                raise RuntimeError(f"no option chain could be read for {st['unavailable']} names")
+            self.db.checkpoint_job(job, str(session_date), st)
+            self.db.finish_job(job, str(session_date), True)
+            log.info("option quotes (%s) for %s: %s", slot, session_date, st)
+            return st
+        except Exception as e:
+            self.db.finish_job(job, str(session_date), False, f"{type(e).__name__}: {e}")
+            raise
 
     def premarket(self, session_date: date, now: Optional[datetime] = None, publish: bool = True) -> Dict[str, Any]:
         existing = self.db.publication(str(session_date), "premarket")
@@ -873,7 +899,10 @@ class Pipeline:
             cols = sorted(set(model.features) | {f for ch in shadow for f in (self.store.load(ch["version"]).features)})
             self._journal_ctx[rep["report_id"]] = {"features": feats_df, "cols": cols, "contrib": contrib,
                                                    "shadow": shadow, "ranked": ranked, "universe": universe_counts,
-                                                   "assumptions": {"min_prob": model.min_prob, "min_margin": model.min_margin,
+                                                   "assumptions": {"market_regime": regimes.label(
+                                                                       *(float(top.iloc[0][c]) if len(top) and c in top else None
+                                                                         for c in ("mkt_ret20", "mkt_rv20"))),
+                                                                   "min_prob": model.min_prob, "min_margin": model.min_margin,
                                                                    "min_abs_return": self.cfg.labels.min_abs_return,
                                                                    "min_vwap_side_fraction": self.cfg.labels.min_vwap_side_fraction}}
         except Exception:

@@ -37,6 +37,8 @@ from .db import Database
 from .labels import CLASSES, DOWN, RANGE, UP
 from .model import calibrate, encode, fit
 from .provenance import utcnow
+from .regimes import breakdown
+from .regimes import by_day as regimes_by_day
 from .sources import label as source_label
 from .sources import sources_for
 from .stats import block_bootstrap_mean, holm, per_day_log_loss
@@ -102,7 +104,7 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
     data = data.dropna(subset=["label"]).copy()
     data = data[data["label"].isin(CLASSES)]
     srcs = sources_for(feats)
-    cfg_blob = {"method": 2, "kind": kind, "folds": cfg_research.attribution_folds, "min_train": cfg_research.attribution_min_train_sessions,
+    cfg_blob = {"method": 4, "kind": kind, "folds": cfg_research.attribution_folds, "min_train": cfg_research.attribution_min_train_sessions,
                 "embargo": embargo, "boot": cfg_research.attribution_bootstrap, "block": cfg_research.attribution_block_days,
                 "alpha": cfg_research.attribution_alpha, "sources": srcs, "max_train": max_train, "seed": seed}
     chash = hashlib.sha1(json.dumps(cfg_blob, sort_keys=True).encode()).hexdigest()[:16]
@@ -122,6 +124,7 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
     deltas: Dict[str, Dict[Any, float]] = {s: {} for s in srcs}
     fold_means: Dict[str, List[float]] = {s: [] for s in srcs}
     full_daily: Dict[Any, float] = {}
+    usual_daily: Dict[Any, float] = {}          # always forecasting the usual mix of up, down and range days
     for tr_days, te_days in folds:
         tr = data[data["date"].isin(set(tr_days))]
         te = data[data["date"].isin(set(te_days))]
@@ -131,6 +134,8 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
         full = _fit_calibrated(kind, tr, feats, embargo, seed)
         base = per_day_log_loss(full.predict_proba(te), y, te["date"].to_numpy())
         full_daily.update(base)
+        freq = np.bincount(encode(tr["label"]), minlength=3) / len(tr)        # known before the test days
+        usual_daily.update(per_day_log_loss(np.tile(freq, (len(te), 1)), y, te["date"].to_numpy()))
         for s, cols in srcs.items():
             keep = [f for f in feats if f not in set(cols)]
             if not keep or s in no_data:
@@ -177,6 +182,9 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
         "folds": [[str(t[0]), str(t[-1]), str(e[0]), str(e[-1])] for t, e in folds],
         "full_model_test_logloss": float(np.mean(list(full_daily.values()))) if full_daily else None,
         "uniform_logloss": float(np.log(3)), "synthetic": synthetic, "sources": results,
+        "usual_mix_logloss": float(np.mean(list(usual_daily.values()))) if usual_daily else None,
+        "vs_usual_mix": breakdown(full_daily, {d: "all days" for d in full_daily}, usual_daily).get("all days"),
+        "by_regime": breakdown(full_daily, regimes_by_day(data), usual_daily),
         "summary": {v: sorted(s for s, r in results.items() if r["verdict"] == v)
                     for v in ("helps", "no_evidence", "hurts", "not_measurable", "not_tested")},
     }
