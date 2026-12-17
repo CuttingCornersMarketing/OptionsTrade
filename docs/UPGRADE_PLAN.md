@@ -114,7 +114,7 @@ regime with enough days showed clear skill either.
 |---|---|---|---|
 | Stocks, bars, news, option snapshots (indicative) | Alpaca free | in use | $0 |
 | FX | Twelve Data free | in use | $0 |
-| SEC filings | SEC EDGAR | free, needs a User-Agent with contact info | $0 |
+| SEC filings, earnings release times | SEC EDGAR | in use; contact address in `.env` (`SEC_USER_AGENT`) | $0 |
 | Full-market SIP stock data, OPRA option quotes | Alpaca Algo Trader Plus | not purchased | ~$99/mo |
 | Historical option quotes/trades, flow | Polygon Options or ThetaData | not purchased | ~$30–200/mo |
 | Fundamentals, estimates, short interest | e.g. Financial Modeling Prep, Polygon | not purchased | ~$20–100/mo |
@@ -132,23 +132,29 @@ within free rate limits, a few minutes of CPU.
 1. Journal, funnel record, outcome evaluation, metrics (done).
 2. Source contribution measurement, purged validation, champion/challenger (done).
 3. Research Lab page (done, first version).
-4. Multi-horizon forecasts, candidate indicators and regime labels (done). Next: SEC EDGAR filings and news event typing; feature drift monitoring; strategy lab with Optuna.
+4. Multi-horizon forecasts, candidate indicators and regime labels (done). SEC filings and earnings timing (done). Next: news event typing; feature drift monitoring; strategy lab with Optuna.
 5. After a data subscription is approved: options outcome scoring with real bid/ask, IV rank, flow features.
 
 ## Measured results (2026-12-16)
 
-Walk-forward tests on 111,355 rows from 883 sessions (2023-05-10 to 2026-11-16; the locked holdout is excluded). Gains are
-reductions in log loss against the usual mix of outcomes. Reproduce with `ior study all`.
+Walk-forward tests on about 111,400 rows from 883 sessions (2023-05-11 to 2026-11-17; the locked holdout is excluded).
+Tree-model figures for sources and candidates average five trainings. Gains are reductions in log loss.
+Reproduce with `ior source-attribution` and `ior study all`.
 
-* **Existing sources:** none clearly helps or hurts. Forex is closest (+0.0044, interval -0.0001 to +0.0089, corrected p 0.40).
-* **New indicators:** none of the 8 groups passed, alone or together (together +0.0008, interval -0.0007 to +0.0021).
-* **Horizons:** no horizon shows skill at predicting direction. The tree model does predict move *size* better than the
-  usual mix at 15, 30 and 60 minutes, next close, and 5 sessions (gains of about 0.009 to 0.011). The published
-  same-day horizon shows neither.
+* **Existing sources:** none passes the test for helping or hurting. Forex is closest (+0.0035, interval -0.0015 to +0.0083).
+* **New inputs, group by group:** none of the 10 groups passes (8 indicator groups, earnings timing, SEC filings).
+* **All new inputs together:** a small gain (+0.0021, interval +0.0009 to +0.0032, corrected p 0.011, positive in all 5 folds).
+  The published horizon scores slightly below the usual mix without them, so this only brings it to about level. The question
+  was also asked several times that day, which makes the p-value optimistic. Only groups that pass alone enter a challenger.
+* **Horizons:** none shows skill at predicting direction. The tree model predicts move *size* better than the usual mix at
+  15, 30 and 60 minutes and 5 sessions in every run; other horizons pass in some runs only. These are single trainings.
+* **Earnings:** open-to-close moves were about 2.25 times as large, relative to recent volatility, right after a release
+  (1,604 cases). Estimated next dates were exact in 46% of 7,198 past cases, within 3 days in 66% and within a week in 88%.
 
-An earlier run the same day reported that all the new indicators together helped (+0.0022, p 0.018). Its forex history
-was missing EUR/USD after a rate-limit failure; with complete data the effect was gone. A missing currency pair now
-blanks the average dollar move instead of silently averaging the rest.
+**Why five trainings.** The tree model stops training based on a random tenth of its rows. With one training per
+measurement, "all new inputs together" was reported as helping, not helping, then helping again on the same day, and one
+seed in five would have admitted a group the others rejected. An earlier version of this note blamed the first flip on a missing
+EUR/USD history. That gap was real and is fixed, but training luck is the better explanation.
 
 ## Status by phase
 
@@ -159,7 +165,7 @@ blanks the average dollar move instead of silently averaging the rest.
 | 3 News intelligence | Existing Alpaca news with dedupe and point-in-time handling. NLP/graph: not built |
 | 4 Event studies | Not built |
 | 5 Options intelligence | Contract matching and IV check, plus **twice-daily quote collection**: IV, skew, term structure, put/call ratios, implied move. IV rank appears after 60 collected days. Options flow needs paid data |
-| 6 Fundamentals/macro | Not built (needs data) |
+| 6 Fundamentals/macro | **Started:** earnings release times, estimated next dates, 8-Ks, offerings and insider filings from the SEC index. Shown as report notes; no model uses them. Financial statements, estimates and macro data: not built |
 | 7 Regimes | **First version:** fixed-threshold SPY trend and volatility labels on every prediction, with skill per regime. Regime-specific models: not built |
 | 8 Ensemble | Existing baseline-vs-tree selection. Component ensemble: not built |
 | 9 Horizons | **Built:** 15, 30 and 60 minutes, next close, and 3, 5 and 10 sessions, each with its own model, journal rows and scoring. Research only, never published as CALL/PUT |

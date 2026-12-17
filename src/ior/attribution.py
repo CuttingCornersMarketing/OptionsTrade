@@ -76,6 +76,17 @@ def _fit_calibrated(kind: str, train: pd.DataFrame, feats: List[str], embargo: i
     return m
 
 
+def mean_daily_loss(kind: str, tr: pd.DataFrame, te: pd.DataFrame, feats: List[str], embargo: int, seed: int, repeats: int) -> Dict[Any, float]:
+    """Per-day test loss, averaged over `repeats` trainings with different seeds.
+
+    The tree model decides when to stop from a random tenth of its rows, so one training can look better or worse by
+    luck, by about as much as a useful source adds. The day-level bootstrap cannot see that, so it is averaged out here."""
+    y, d = encode(te["label"]), te["date"].to_numpy()
+    runs = [per_day_log_loss(_fit_calibrated(kind, tr, feats, embargo, seed + r).predict_proba(te), y, d)
+            for r in range(repeats if kind == "tree" else 1)]
+    return {k: float(np.mean([r[k] for r in runs])) for k in runs[0]}
+
+
 def data_hash(data: pd.DataFrame, feats: List[str]) -> str:
     h = hashlib.sha1()
     h.update(json.dumps([len(data), str(data["date"].min()), str(data["date"].max()),
@@ -104,7 +115,7 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
     data = data.dropna(subset=["label"]).copy()
     data = data[data["label"].isin(CLASSES)]
     srcs = sources_for(feats)
-    cfg_blob = {"method": 4, "kind": kind, "folds": cfg_research.attribution_folds, "min_train": cfg_research.attribution_min_train_sessions,
+    cfg_blob = {"method": 5, "repeats": cfg_research.attribution_repeats, "kind": kind, "folds": cfg_research.attribution_folds, "min_train": cfg_research.attribution_min_train_sessions,
                 "embargo": embargo, "boot": cfg_research.attribution_bootstrap, "block": cfg_research.attribution_block_days,
                 "alpha": cfg_research.attribution_alpha, "sources": srcs, "max_train": max_train, "seed": seed}
     chash = hashlib.sha1(json.dumps(cfg_blob, sort_keys=True).encode()).hexdigest()[:16]
@@ -131,8 +142,7 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
         if tr["label"].nunique() < 3 or te.empty:
             continue
         y = encode(te["label"])
-        full = _fit_calibrated(kind, tr, feats, embargo, seed)
-        base = per_day_log_loss(full.predict_proba(te), y, te["date"].to_numpy())
+        base = mean_daily_loss(kind, tr, te, feats, embargo, seed, cfg_research.attribution_repeats)
         full_daily.update(base)
         freq = np.bincount(encode(tr["label"]), minlength=3) / len(tr)        # known before the test days
         usual_daily.update(per_day_log_loss(np.tile(freq, (len(te), 1)), y, te["date"].to_numpy()))
@@ -140,8 +150,7 @@ def run_ablation(data: pd.DataFrame, feats: List[str], cfg_research, embargo: in
             keep = [f for f in feats if f not in set(cols)]
             if not keep or s in no_data:
                 continue
-            m = _fit_calibrated(kind, tr, keep, embargo, seed)
-            dl = per_day_log_loss(m.predict_proba(te), y, te["date"].to_numpy())
+            dl = mean_daily_loss(kind, tr, te, keep, embargo, seed, cfg_research.attribution_repeats)
             d = {k: dl[k] - base[k] for k in base}
             deltas[s].update(d)
             fold_means[s].append(float(np.mean(list(d.values()))))
@@ -217,10 +226,9 @@ def run_admission(data: pd.DataFrame, feats: List[str], candidates: Dict[str, Li
     folds = purged_folds(days, rc.attribution_folds, rc.attribution_min_train_sessions, embargo) if tests else []
     for tr_days, te_days in folds:
         tr, te = data[data["date"].isin(set(tr_days))], data[data["date"].isin(set(te_days))]
-        y, d = encode(te["label"]), te["date"].to_numpy()
-        base = per_day_log_loss(_fit_calibrated(kind, tr, feats, embargo, seed).predict_proba(te), y, d)
+        base = mean_daily_loss(kind, tr, te, feats, embargo, seed, rc.attribution_repeats)
         for s, cols in tests.items():
-            plus = per_day_log_loss(_fit_calibrated(kind, tr, feats + cols, embargo, seed).predict_proba(te), y, d)
+            plus = mean_daily_loss(kind, tr, te, feats + cols, embargo, seed, rc.attribution_repeats)
             g = {k: base[k] - plus[k] for k in base}
             delta[s].update(g)
             folds_up[s] += int(np.mean(list(g.values())) > 0)
@@ -235,14 +243,14 @@ def run_admission(data: pd.DataFrame, feats: List[str], candidates: Dict[str, Li
         res[s] = {"label": "All candidates together" if s == "all_candidates" else source_label(s), "features": tests.get(s, cand.get(s, [])),
                   "verdict": verdict, "gain": x["mean"] if x else 0.0, "ci95": [x["lo"], x["hi"]] if x else [0.0, 0.0],
                   "p_holm": up[s] if x else 1.0, "folds_positive": folds_up.get(s, 0), "folds": len(folds) if x else 0}
-    out = {"kind": "admission", "model_kind": kind, "base_features": len(feats), "data_window": [str(days[0]), str(days[-1])],
+    out = {"kind": "admission", "model_kind": kind, "base_features": len(feats), "repeats": rc.attribution_repeats, "data_window": [str(days[0]), str(days[-1])],
            "n_rows": int(len(data)), "n_days": len(days), "synthetic": synthetic, "sources": res,
            "admitted": sorted(s for s, r in res.items() if r["verdict"] == "helps" and s != "all_candidates")}
     if db is not None:
         out["run_id"] = f"adm-{utcnow().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
         db.conn.execute("INSERT INTO source_attribution_runs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (out["run_id"], utcnow().isoformat(), "admission", json.dumps(out["data_window"]),
-                         hashlib.sha1(json.dumps([kind, feats, tests]).encode()).hexdigest()[:16], data_hash(data, feats), kind,
+                         hashlib.sha1(json.dumps([kind, feats, tests, rc.attribution_repeats]).encode()).hexdigest()[:16], data_hash(data, feats), kind,
                          out["n_rows"], out["n_days"], json.dumps(out, default=str), int(synthetic)))
     return out
 

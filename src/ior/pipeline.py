@@ -28,6 +28,7 @@ from .opening_range import analyze as or_analyze, judge as or_judge
 from .options import SELECTION_CRITERIA, build_candidates, choose, iv_check
 from .panel import PanelResult, build_panel, screen_and_rank
 from .provenance import QuoteStatus, SourceStatus, utcnow
+from .filings import filing_notes
 from .technical import CANDIDATES, candidate_columns
 from .report import FEATURE_LABELS, times_block, to_csv, to_html, to_json
 
@@ -227,7 +228,7 @@ def build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple[pd.Data
 def dataset_fingerprint(md, cfg: Settings) -> str:
     """Changes whenever saved rows would no longer match freshly built ones: data settings, feature code, CSV inputs."""
     src = Path(__file__).parent
-    files = [src / n for n in ("panel.py", "features.py", "labels.py", "news.py", "technical.py")]
+    files = [src / n for n in ("panel.py", "features.py", "labels.py", "news.py", "technical.py", "filings.py")]
     files += sorted((src / "strategies").glob("*.py")) + sorted((src / "data").glob("*.py"))
     csv_dir = getattr(md, "csv_dir", None)
     files += sorted(Path(csv_dir).glob("*.csv")) if csv_dir else []
@@ -237,6 +238,7 @@ def dataset_fingerprint(md, cfg: Settings) -> str:
         "universe": c["universe"], "labels": c["labels"], "strategies": c["strategies"],
         "publish_minutes": cfg.schedule.publish_minutes_before_open,
         "prior_session_bars": cfg.research.prior_session_bars,
+        "sec": bool(getattr(getattr(md, "sec", None), "configured", False)),
         "label_code": inspect.getsource(attach_labels) + inspect.getsource(open_returns)}, sort_keys=True, default=str).encode())
     for f in files:
         h.update(f.name.encode() + f.read_bytes())
@@ -875,6 +877,9 @@ class Pipeline:
                 scheduled.append("earnings after close")
             if r.get("earn_today"):
                 risks.append("earnings released before the open")
+            notes = filing_notes(r, d)
+            risks += notes
+            scheduled += [x for x in notes if x.startswith("earnings")]
             if abs(r["gap_pct"]) > 3 * r["rv20"] / np.sqrt(252):
                 risks.append(f"large premarket gap ({r['gap_pct'] * 100:+.1f}%)")
             if macro_today:

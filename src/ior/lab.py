@@ -364,7 +364,7 @@ NOT_BUILT = [
     "Live market intelligence and breaking-news monitoring during market hours",
     "Global news NLP, company relationship graph and event studies",
     "Options flow, and option results for past dates (both need paid data; collection of new quotes has started)",
-    "Fundamentals, short interest and macro releases",
+    "Financial statements, analyst estimates, short interest and macro releases",
     "Strategy lab with automated hyperparameter search",
 ]
 

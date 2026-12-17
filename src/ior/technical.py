@@ -14,6 +14,8 @@ from typing import Dict, List
 import numpy as np
 import pandas as pd
 
+from .filings import FILING_LABELS, FILING_SOURCES
+
 CANDIDATES: Dict[str, List[str]] = {
     "ta_momentum": ["rsi14", "stochrsi", "macd_hist", "roc10", "rsi_divergence"],
     "ta_trend": ["adx14", "di_diff", "dist_sma50", "dist_sma200", "ema_gap"],
@@ -23,14 +25,16 @@ CANDIDATES: Dict[str, List[str]] = {
     "ta_weekly_monthly": ["rsi_weekly", "macd_weekly", "ret_63d", "ret_126d"],
     "relative_strength": ["rs_spy_5d", "rs_spy_20d"],
     "prior_session_intraday": ["pi_first30", "pi_last60", "pi_close_vwap", "pi_rsi_5m", "pi_rsi_30m", "pi_late_volume"],
+    **FILING_SOURCES,                                   # computed in filings.py
 }
 CANDIDATE_LABELS = {
     "ta_momentum": "Indicators: momentum (RSI, MACD, ROC)", "ta_trend": "Indicators: trend (ADX, moving averages)",
     "ta_bands": "Indicators: bands (Bollinger, Keltner)", "ta_volume": "Indicators: volume (OBV, MFI, VWAP)",
     "ta_price_action": "Indicators: price action (candles, breakouts)", "ta_weekly_monthly": "Indicators: weekly and monthly trend",
     "relative_strength": "Strength relative to SPY", "prior_session_intraday": "Previous session's 5- and 30-minute bars",
+    **FILING_LABELS,
 }
-DAILY_COLS = [c for g, cols in CANDIDATES.items() if g not in ("relative_strength", "prior_session_intraday") for c in cols]
+DAILY_COLS = [c for g, cols in CANDIDATES.items() if g.startswith("ta_") for c in cols]
 PRIOR_COLS = CANDIDATES["prior_session_intraday"]
 
 

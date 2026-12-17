@@ -23,5 +23,5 @@ def cfg(tmp_path):
         "universe": {"top_n": 20, "min_avg_dollar_volume": 5_000_000.0},
         "backtest": {"train_sessions": 120, "validation_sessions": 40, "test_sessions": 20},
         "signals": {"min_validation_coverage": 0.01},
-        "research": {"prior_session_bars": False, "horizon_study_enabled": False},
+        "research": {"prior_session_bars": False, "horizon_study_enabled": False, "attribution_repeats": 1},
     })

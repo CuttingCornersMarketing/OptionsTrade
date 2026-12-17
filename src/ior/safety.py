@@ -188,4 +188,4 @@ def install_log_redaction(secret_env_names: List[str]) -> None:
 
 
 SECRET_ENV_NAMES = ["ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY", "TWELVEDATA_API_KEY", "IOR_NOTIFY_WEBHOOK_URL",
-                    "IOR_NTFY_TOPIC_URL"]
+                    "IOR_NTFY_TOPIC_URL", "SEC_USER_AGENT"]

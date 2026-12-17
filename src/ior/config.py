@@ -177,6 +177,7 @@ class ResearchConfig:
     attribution_bootstrap: int = 2000
     attribution_block_days: int = 5
     attribution_alpha: float = 0.05
+    attribution_repeats: int = 5               # trainings averaged per tree measurement, so seed luck cannot decide a verdict
     prune_no_evidence: bool = False            # pruned challenger drops only sources that hurt, unless True
     weighted_challenger: bool = True           # also train a challenger that applies the influence weights
     weighted_members: int = 10                 # ensemble size; weights are applied in steps of 1/members
@@ -189,6 +190,7 @@ class ResearchConfig:
     # Candidate indicators (technical.py) are measured each week and enter a challenger only if they help.
     prior_session_bars: bool = True            # also read the previous session's 5-minute bars for the ranked names
     admission_enabled: bool = True
+    sec_budget_seconds: float = 40.0           # longest the live report waits for SEC filings
     # Other forecast horizons: recorded and scored, never published as CALL or PUT.
     horizons_enabled: bool = True
     horizon_study_enabled: bool = True

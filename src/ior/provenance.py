@@ -83,8 +83,9 @@ ACTIONABLE_QUOTE_STATUSES = {QuoteStatus.CURRENT}
 _PROVIDER_KEYS = {
     "alpaca": "ALPACA_API_KEY_ID / ALPACA_API_SECRET_KEY",
     "twelvedata": "TWELVEDATA_API_KEY",
+    "sec_edgar": "SEC_USER_AGENT",
 }
-_PROVIDER_NAMES = {"alpaca": "Alpaca", "twelvedata": "Twelve Data"}
+_PROVIDER_NAMES = {"alpaca": "Alpaca", "twelvedata": "Twelve Data", "sec_edgar": "SEC EDGAR"}
 
 
 def explain_unavailable(prov: "Provenance", what: str) -> str:

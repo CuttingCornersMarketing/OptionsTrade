@@ -14,6 +14,7 @@ from .calendar import ET, UTC, prev_trading_day, session, trading_days
 from .config import Settings
 from .data.base import NewsItem
 from .features import (asof_join, add_derived, assert_no_leakage, cutoff_for, daily_features, strategy_panel)
+from .filings import FILING_FEATURES, LOOKBACK_DAYS, filing_features
 from .news import dedupe, news_features, point_in_time, score_items
 from .provenance import Provenance, SourceStatus, explain_unavailable
 from .technical import PRIOR_COLS, session_shapes, technical_panel
@@ -29,6 +30,7 @@ class PanelResult:
     provenance: List[Provenance] = field(default_factory=list)
     news_by_key: Dict[tuple, list] = field(default_factory=dict)       # (symbol, date) -> scored news
     news_status: Dict[date, SourceStatus] = field(default_factory=dict)
+    sec_missing: List[str] = field(default_factory=list)               # names whose SEC filings could not be refreshed
     fx_status: Dict[date, SourceStatus] = field(default_factory=dict)
     macro: pd.DataFrame = field(default_factory=pd.DataFrame)
     strategy_states: Dict[tuple, dict] = field(default_factory=dict)
@@ -221,6 +223,25 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
         panel["earn_today"] = [1.0 if k in bmo else 0.0 for k in keys]
         panel["earn_today_amc"] = [1.0 if k in amc else 0.0 for k in keys]
         panel["earn_prev_amc"] = [1.0 if k in amc else 0.0 for k in prevk]
+    # 6b. SEC filing index (accepted before the cutoff only). Optional: blank when no contact address is configured.
+    sec = getattr(md, "sec", None)
+    if sec is not None and sec.configured:
+        # A single-day (live) build refreshes the highest-ranked names first and stops after a fixed time, so a slow
+        # SEC site cannot hold up the report. Names not refreshed stay blank.
+        order = panel.sort_values("vol_score", ascending=False, na_position="last")["symbol"].drop_duplicates()
+        sf = sec.filings([s for s in order if s not in CONTEXT_SYMBOLS], min(cutoffs.values()) - timedelta(days=LOOKBACK_DAYS + 5),
+                         max(cutoffs.values()), cfg.research.sec_budget_seconds if len(days) == 1 else None)
+        res.provenance.append(sf.prov)
+        blank = set(sf.prov.extra["missing"]) | set(sf.prov.extra.get("not_sec_filers", [])) | set(CONTEXT_SYMBOLS)
+        feats = filing_features(sf.data, panel[["symbol", "date", "prev_session", "cutoff"]], set(syms) - blank)
+        panel = pd.concat([panel, feats], axis=1)
+        res.sec_missing = sf.prov.extra["missing"]
+        if res.sec_missing:
+            res.warnings.append(f"SEC filings not loaded for {len(res.sec_missing)} of {len(syms)} screened names; "
+                                "earnings and filing notes may be missing for them")
+    else:
+        for c in FILING_FEATURES:
+            panel[c] = np.nan
     res.macro = md.macro_events(first, last + timedelta(days=1)).data
 
     # 7. News (received <= cutoff only) -------------------------------------------------------
