@@ -190,6 +190,7 @@ class ResearchConfig:
     # Candidate indicators (technical.py) are measured each week and enter a challenger only if they help.
     prior_session_bars: bool = True            # also read the previous session's 5-minute bars for the ranked names
     admission_enabled: bool = True
+    combined_challenger: bool = True           # also shadow one model that gets every measurable candidate at once
     sec_budget_seconds: float = 40.0           # longest the live report waits for SEC filings
     # Other forecast horizons: recorded and scored, never published as CALL or PUT.
     horizons_enabled: bool = True

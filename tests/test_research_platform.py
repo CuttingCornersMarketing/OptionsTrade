@@ -325,6 +325,41 @@ def test_retrain_registers_a_weighted_challenger(pipe, cfg):
     assert len(ms) == 1 and attribution.latest_runs(pipe.db)[0]["results"]["model_kind"] == champ.kind
 
 
+def test_every_challenger_of_one_retrain_runs_in_shadow(pipe):
+    data, feats = _constructed(n_days=60)
+    champ = fit("logistic", data, feats)
+    pipe.store.save(champ)
+    pipe.store.add_event(champ.version, "baseline_champion", "1900-01-01", {})
+    want = set()
+    for n in range(1, 6):                                          # all sources, pruned, weighted, expanded, combined
+        m = fit("logistic", data, feats[:-n])
+        pipe.store.save(m)
+        pipe.store.add_event(m.version, "registered_challenger", "2020-01-01", {})
+        want.add(m.version)
+    assert len(want) == 5
+    assert {m.version for m in pipe.store.challengers_for(date(2030, 1, 1))} == want
+
+
+def test_retrain_registers_one_challenger_with_every_measurable_candidate(pipe, cfg, monkeypatch):
+    from ior.technical import CANDIDATES
+    cfg.research.attribution_min_train_sessions, cfg.research.attribution_bootstrap = 80, 200
+    cfg.research.weighted_challenger = cfg.research.horizons_enabled = False
+    monkeypatch.setattr(pipe, "_admission", lambda *a: None)       # it does not depend on any group passing alone
+    champ = pipe.champion_or_bootstrap(date(2024, 6, 10))
+    cp = pipe.retrain(date(2024, 6, 17))
+    regs = {json.loads(e["detail"])["sources"]: e for e in pipe.store.events() if e["event"] == "registered_challenger"}
+    info = json.loads(regs["combined"]["detail"])
+    m = pipe.store.load(regs["combined"]["version"])
+    assert {"ta_momentum", "ta_trend"} <= set(info["added"])
+    assert "prior_session_intraday" not in info["added"]           # switched off here, so there is no history to learn from
+    extra = {c for s in info["added"] for c in CANDIDATES[s]}
+    assert set(m.features) - set(pipe.store.load(regs["all"]["version"]).features) == extra
+    assert cp["champion"] == champ.version and m.version in cp["challengers"]      # shadow only, not published
+    cfg.research.combined_challenger = False
+    cp2 = pipe.retrain(date(2024, 6, 24))
+    assert all("combined" not in pipe.store.load(v).metrics.get("note", "") for v in cp2["challengers"])
+
+
 # ------------------------------------------------------------------ training history reuse
 def _spy(monkeypatch):
     calls = []

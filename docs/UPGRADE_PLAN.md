@@ -97,7 +97,8 @@ regime with enough days showed clear skill either.
    The influence weight shrinks toward zero as evidence weakens. Sources are measured on the same model type as the
    published model (`attribution_model="champion"`).
    Influence never edits the published model. It is applied by training challengers: one without the sources that hurt,
-   and a source-weighted ensemble in which a source with weight 0.3 is an input to 30% of the members. Each must pass
+   a source-weighted ensemble in which a source with weight 0.3 is an input to 30% of the members, one with the candidate
+   groups that passed alone, and one with every measurable candidate group. Each must pass
    the promotion rules, with wider confidence intervals when several challengers are compared at once.
 6. **Prospective check.** Each journaled prediction stores how much each source pushed it toward up or down. As
    outcomes mature, the platform measures whether each source's pushes were right, on predictions made before the
@@ -145,7 +146,9 @@ Reproduce with `ior source-attribution` and `ior study all`.
 * **New inputs, group by group:** none of the 10 groups passes (8 indicator groups, earnings timing, SEC filings).
 * **All new inputs together:** a small gain (+0.0021, interval +0.0009 to +0.0032, corrected p 0.011, positive in all 5 folds).
   The published horizon scores slightly below the usual mix without them, so this only brings it to about level. The question
-  was also asked several times that day, which makes the p-value optimistic. Only groups that pass alone enter a challenger.
+  was also asked several times that day, which makes the p-value optimistic. The
+  owner chose to let the combined set compete anyway: from 2026-12-19 the weekly retrain also registers one challenger with
+  every measurable group (`combined_challenger`). It faces the same shadow, holdout and promotion rules as the others.
 * **Horizons:** none shows skill at predicting direction. The tree model predicts move *size* better than the usual mix at
   15, 30 and 60 minutes and 5 sessions in every run; other horizons pass in some runs only. These are single trainings.
 * **Earnings:** open-to-close moves were about 2.25 times as large, relative to recent volatility, right after a release

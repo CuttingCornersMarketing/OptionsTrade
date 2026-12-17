@@ -171,8 +171,9 @@ def metrics_section(db: Database) -> str:
 def candidates_section(db: Database) -> str:
     out = ["<h2 id='indicators'>Candidate indicators</h2>",
            "<p class='muted'>New technical indicators are tested before any model may use them: each group is added to the current "
-           "inputs, and <b>gain</b> is how much out-of-sample log loss improves. Only groups that pass enter a challenger, which must "
-           "then beat the published model. Adding everything at once shows whether piling in indicators helps or adds noise.</p>"]
+           "inputs, and <b>gain</b> is how much out-of-sample log loss improves. Groups that pass get a challenger of their own, "
+           "and one more challenger uses every group with enough history at once. Challengers run unpublished and must beat the "
+           "published model before replacing it.</p>"]
     runs = latest_runs(db, "admission", 1)
     if not runs:
         return "".join(out) + "<p class='muted'>Not tested yet. The test runs with the weekly retrain.</p>"

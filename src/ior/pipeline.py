@@ -61,6 +61,7 @@ def attach_labels(md, panel: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
     return out
 
 
+MAX_CHALLENGERS = 5       # one retrain can register: all sources, pruned, weighted, expanded, combined
 CHAMPION_EVENTS = ("promoted", "rolled_back", "baseline_champion")
 
 
@@ -132,7 +133,7 @@ class ModelStore:
         v = self.champion_version_for(d)
         return self.load(v) if v else None
 
-    def challengers_for(self, d: date, limit: int = 4) -> List[FittedModel]:
+    def challengers_for(self, d: date, limit: int = MAX_CHALLENGERS) -> List[FittedModel]:
         """Challengers registered on or before d that were not yet promoted or rejected (run in shadow)."""
         champ = self.champion_version_for(d) if self.has_registry() else None
         ev = self.events()
@@ -458,9 +459,9 @@ class Pipeline:
            the locked holdout);
         3. compare last week's shadow challengers with the champion on the locked holdout and promote only if every
            predeclared rule passes;
-        4. train new challengers to run in shadow next week: all sources, one without the sources that hurt, and one
-           that gives each source influence in proportion to its evidence, and one that adds any candidate indicators
-           that improved out-of-sample forecasts;
+        4. train new challengers to run in shadow next week: all sources, one without the sources that hurt, one
+           that gives each source influence in proportion to its evidence, one that adds any candidate indicators
+           that improved out-of-sample forecasts, and one that adds every measurable candidate at once;
         5. retrain and measure the other forecast horizons.
         Idempotent per session_date; on failure the champion stays in use."""
         from . import attribution as attr_mod
@@ -533,6 +534,13 @@ class Pipeline:
                     m_x = train_model(self.md, self.fx, self.cfg, session_date, self.store, features=feats + extra,
                                       prepared=(data, win), note="added: " + ", ".join(admission["admitted"]))
                     new.append((m_x, {"sources": "expanded", "added": admission["admitted"]}))
+                if rc.combined_challenger:
+                    try:
+                        m_c = self._combined_challenger(data, win, feats, session_date)
+                        if m_c is not None and m_c[0].version not in {m.version for m, _ in new}:
+                            new.append(m_c)
+                    except Exception:      # an extra candidate must never cost the weekly cycle its other results
+                        log.exception("combined challenger failed")
             for m, info in new:
                 self.store.add_event(m.version, "registered_challenger", str(session_date),
                                      {**info, "attribution_run": (attr or {}).get("run_id") or (attr or {}).get("reused_run"), "data_end": m.metrics.get("data_end")})
@@ -558,6 +566,24 @@ class Pipeline:
         except Exception as e:
             self.db.finish_job(job, str(session_date), False, f"{type(e).__name__}: {e}")
             raise
+
+    def _combined_challenger(self, data, win, feats, session_date) -> Optional[Tuple[FittedModel, Dict[str, Any]]]:
+        """One model with every candidate source that has enough history, whether or not it passed alone: weak sources
+        can help together. Passing nothing beforehand is safe because it only runs in shadow and must beat the
+        champion under the same promotion rules as any other challenger."""
+        from .attribution import days_with_data
+        seen = data[~data["date"].isin(set(win["holdout"]))]
+        added = {}
+        for src, cols in CANDIDATES.items():
+            cols = [c for c in cols if c in seen and c not in feats]
+            if cols and days_with_data(seen, cols) >= self.cfg.research.attribution_min_train_sessions:
+                added[src] = cols
+        if not added:
+            return None
+        m = train_model(self.md, self.fx, self.cfg, session_date, self.store,
+                        features=feats + [c for cols in added.values() for c in cols],
+                        prepared=(data, win), note="combined: " + ", ".join(added))
+        return m, {"sources": "combined", "added": list(added)}
 
     def _admission(self, data, win, feats, session_date, synthetic) -> Optional[Dict[str, Any]]:
         from .attribution import run_admission
