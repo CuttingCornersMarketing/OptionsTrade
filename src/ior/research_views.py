@@ -15,6 +15,16 @@ from . import ondemand
 from .db import Database
 
 E = html.escape
+
+
+def T(iso: Optional[str]) -> str:
+    """An ISO timestamp as Eastern and Central time."""
+    from datetime import datetime
+    from .calendar import fmt_et_ct
+    try:
+        return fmt_et_ct(datetime.fromisoformat(str(iso)))
+    except (TypeError, ValueError):
+        return str(iso or "")
 CSS = ("body{font:14px/1.45 -apple-system,system-ui,sans-serif;margin:24px auto;max-width:1150px;padding:0 16px;color:#1d1d1f}"
        "h1{margin-bottom:4px}h2{margin-top:30px;border-bottom:1px solid #ddd;padding-bottom:4px}"
        "table{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}th,td{border-bottom:1px solid #eee;padding:5px 8px;text-align:left;vertical-align:top}"
@@ -26,8 +36,8 @@ CSS = ("body{font:14px/1.45 -apple-system,system-ui,sans-serif;margin:24px auto;
        "button{font-size:15px;padding:8px 14px;border-radius:8px;border:1px solid #888;background:#fff;cursor:pointer;margin:2px}"
        "button.primary{background:#1d1d1f;color:#fff;border-color:#1d1d1f}details{margin:8px 0}summary{cursor:pointer;font-weight:600;font-size:16px;padding:6px 0}"
        ".CALL{color:#0a7d32}.PUT{color:#b3261e}.big{font-size:26px;font-weight:700}code{background:#f2f2f2;padding:1px 4px;border-radius:4px}"
-       "@media (prefers-color-scheme: dark){body{background:#111;color:#eee}th,.card{background:#1d1d1f}td,th{border-color:#333}"
-       "button{background:#222;color:#eee}#sugg div:hover{background:#222}input[type=search]{background:#1d1d1f;color:#eee}code{background:#222}}")
+       "@media (prefers-color-scheme: dark){body{background:#111;color:#eee}a{color:#6cb4ff}th,.card{background:#1d1d1f}td,th{border-color:#333}"
+       "button{background:#222;color:#eee}button.primary{background:#eee;color:#111;border-color:#eee}.warn{background:#3a2a10}#sugg div:hover{background:#222}input[type=search]{background:#1d1d1f;color:#eee}code{background:#222}}")
 NAV = ("<p class='muted'>Research only: this system cannot place, change or cancel orders. "
        "<a href='/'>Top 50 report</a> · <a href='/research'>Search</a> · <a href='/research/history'>Search history &amp; AI learning</a> · "
        "<a href='/lab'>Research lab</a></p>")
@@ -58,7 +68,7 @@ def search_box(value: str = "") -> str:
 def search_page(db: Database) -> str:
     recent = ondemand.history(db, limit=15)
     rows = "".join(f"<tr><td><a href='/research/r/{E(r['research_id'])}'>{E(r['symbol'])}</a></td><td>{E(r['classification'] or '')}</td>"
-                   f"<td>{E(r['created_at'][:16].replace('T', ' '))} UTC</td></tr>" for r in recent)
+                   f"<td>{E(T(r['created_at']))}</td></tr>" for r in recent)
     wl = ondemand.watchlist(db)
     cov = ("<h2>Coverage</h2><ul><li><b>Model forecast</b> (CALL / PUT / NO TRADE): US common stocks with listed options.</li>"
            "<li><b>Research without a forecast</b>: US ETFs and ADRs, index ETFs (S&amp;P 500, Dow, Nasdaq-100, Russell 2000), "
@@ -113,12 +123,12 @@ def instrument_page(db: Database, iid: str, cfg) -> str:
                            + (" (the session has opened, so it is for reference only and not used for learning)." if plan["after_open"] else "."),
               "early": f"A forecast now is an early snapshot for the {plan['session_date']} session.",
               "unavailable": f"The next model forecast can be made for the {plan['session_date']} session from "
-                             f"{(plan.get('available_from') or '')[11:16]} UTC; research now gives everything except the forecast."}[plan["mode"]]
+                             f"{T(plan.get('available_from'))}; research now gives everything except the forecast."}[plan["mode"]]
     btns = ("<p><select id='hz'><option value='all'>All timeframes</option><option value='session_open_to_close'>Session open to close</option></select> "
             "<button class='primary' onclick='run(false)'>RUN FULL AI RESEARCH</button><button onclick='run(true)'>Refresh research</button> "
             + (f"<button onclick='watchlist(false)'>Remove from watchlist</button>" if on_wl else "<button onclick='watchlist(true)'>Add to watchlist</button>")
             + f" <a href='/research/compare?ids={E(iid)}'>Compare</a></p><p class='muted'>{E(timing)}</p><div id='prog'></div>")
-    prev = "".join(f"<tr><td><a href='/research/r/{E(r['research_id'])}'>{E(r['created_at'][:16].replace('T', ' '))} UTC</a></td>"
+    prev = "".join(f"<tr><td><a href='/research/r/{E(r['research_id'])}'>{E(T(r['created_at']))}</a></td>"
                    f"<td>{E(r['classification'] or '')}</td><td>{E(r['session_date'] or '')}</td><td>{E(r['model_version'] or '')}</td></tr>" for r in hist)
     js = RUN_JS % (json.dumps(iid), f"watch({json.dumps(running[0])});" if running else "")
     return _page(it.symbol, head + btns + ("<h2>Previous research</h2><table><tr><th>When</th><th>Result</th><th>Session</th><th>Model</th></tr>"
@@ -173,11 +183,11 @@ def report_page(db: Database, rid: str) -> str:
              f"expected move {fin['expected_move_pct']:+.2f}% · data quality {E(fin['data_quality'])}</p>") if "prob_up" in fin else ""
     head = (f"<h1>{E(it['symbol'])} <span class='muted' style='font-weight:400'>{E(it['name'])}</span></h1>"
             f"<p>{E(it['instrument_type'].upper())} · {E(it['exchange'])} · {E(it['currency'])} · {E(b.get('market_status', ''))}"
-            + (f" · last {md['last_price']} ({md.get('change_pct', 0):+.2f}%) at {E(str(md.get('last_price_time')))}" if md.get("last_price") else "") + "</p>"
+            + (f" · last {md['last_price']} ({md.get('change_pct', 0):+.2f}%) at {E(T(md.get('last_price_time')) if 'T' in str(md.get('last_price_time')) else str(md.get('last_price_time')))}" if md.get("last_price") else "") + "</p>"
             f"<p class='big {E(cls)}'>{E(cls)}</p>{probs}"
-            f"<p class='muted'>Generated {E(b['generated_at'][:19])} UTC · research id {E(rid)} · origin {E(b['origin'])}"
-            + (f" · model {E(m.get('model_version', ''))} · data cutoff {E(str(m.get('data_cutoff', ''))[:19])} UTC · "
-               f"horizon {E(m.get('horizon', ''))} for {E(m.get('session_date', ''))}, expires {E(str(m.get('expires_at', ''))[:19])} UTC" if m.get("model_version") else "")
+            f"<p class='muted'>Generated {E(T(b['generated_at']))} · research id {E(rid)} · origin {E(b['origin'])}"
+            + (f" · model {E(m.get('model_version', ''))} · data cutoff {E(T(m.get('data_cutoff')))} · "
+               f"horizon {E(m.get('horizon', ''))} for {E(m.get('session_date', ''))}, expires {E(T(m.get('expires_at')))}" if m.get("model_version") else "")
             + f"</p><p><a href='/research/i/{E(it['instrument_id'])}'>Run again / refresh</a> · <a href='/api/research/reports/{E(rid)}'>Download JSON</a> · "
             f"<a href='/research/r/{E(rid)}/download'>Download HTML</a></p>")
     sec = []
