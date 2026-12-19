@@ -182,5 +182,9 @@ def test_no_order_code_in_source():
 def test_api_is_get_only(cfg, tmp_path):
     from ior.api import create_app
     app = create_app(cfg, Database(str(tmp_path / "a.sqlite3")))
+    from ior.api import POST_ROUTES
+    writes = {r.path for r in app.routes if hasattr(r, "methods") and set(r.methods) - {"GET", "HEAD"}}
+    assert writes == POST_ROUTES == {"/api/research", "/api/watchlist"}      # research queue and watchlist only
     methods = {m for r in app.routes if hasattr(r, "methods") for m in r.methods}
-    assert methods <= {"GET", "HEAD"}
+    assert methods <= {"GET", "HEAD", "POST"}
+    assert not any(re.search(r"order|position|account|trade|exercise", p, re.I) for p in writes)

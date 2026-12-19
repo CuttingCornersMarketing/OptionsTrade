@@ -53,13 +53,24 @@ def _premarket_generic(md, symbols: List[str], days: List[date], cutoffs: Dict[d
 
 
 def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Optional[List[str]] = None,
-                with_news: bool = True, with_fx: bool = True, warmup_days: int = 400) -> PanelResult:
+                with_news: bool = True, with_fx: bool = True, warmup_days: int = 400,
+                only_symbols: Optional[List[str]] = None, cutoff_at: Optional[datetime] = None,
+                pool_only: bool = False) -> PanelResult:
+    """Point-in-time features for `days`.
+
+    only_symbols: build just these instruments (any listed type) plus the market-context symbols. The model inputs of
+        one stock do not depend on other stocks, so its values equal those of the full build; the volatility rank does
+        depend on the universe and is not meaningful in such a build.
+    cutoff_at: use an earlier data cutoff than the scheduled one (an on-demand request before the scheduled cutoff).
+    pool_only: stop after the volatility screen (no premarket, news, options or SEC requests)."""
     res = PanelResult(pd.DataFrame())
     days = sorted(days)
     first, last = days[0], days[-1]
     hist_start = first - timedelta(days=warmup_days)
     hist_end = prev_trading_day(last)
     cutoffs = {d: cutoff_for(d, cfg.schedule.publish_minutes_before_open) for d in days}
+    if cutoff_at is not None:
+        cutoffs = {d: min(c, cutoff_at) for d, c in cutoffs.items()}
 
     # 1. Point-in-time listings (incl. names delisted later) ----------------------------------
     assets = md.assets(last, include_inactive=True)
@@ -70,7 +81,10 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
                             + " -- cannot rank or forecast")
         return res
     # Only optionable common stocks can ever be eligible; SPY/QQQ are kept for market context.
-    a = a[((a["asset_type"] == "common") & a["optionable"].fillna(False).astype(bool)) | a["symbol"].isin(CONTEXT_SYMBOLS)]
+    if only_symbols is not None:
+        a = a[a["symbol"].isin(set(only_symbols) | set(CONTEXT_SYMBOLS))]
+    else:
+        a = a[((a["asset_type"] == "common") & a["optionable"].fillna(False).astype(bool)) | a["symbol"].isin(CONTEXT_SYMBOLS)]
     symbols = a["symbol"].tolist()
 
     # 2. Daily bars through the last COMPLETED session before `last` --------------------------
@@ -107,7 +121,7 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
         for i, d in enumerate(all_sessions[1:], 1):
             prev = all_sessions[i - 1]
             t0 = pd.Timestamp(datetime.combine(prev, time(16), ET).astimezone(UTC))
-            t1 = pd.Timestamp(cutoff_for(d, cfg.schedule.publish_minutes_before_open))
+            t1 = pd.Timestamp(cutoffs.get(d) or cutoff_for(d, cfg.schedule.publish_minutes_before_open))
             chg = {}
             last_ts = None
             for p, g in fx_sorted.items():
@@ -169,7 +183,11 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
         panel.loc[g.index[elig], "vol_score"] = score / max(1e-9, sum(cfg.universe.score_components.values()))
         res.universe_counts[d] = {"listed_optionable_common": int((g["asset_type"] == "common").sum()), "stock_eligible": int(elig.sum())}
     pre_rank = panel.groupby("date")["vol_score"].rank(ascending=False, method="first")
-    panel = panel[(pre_rank <= cfg.universe.candidate_pool) | panel["symbol"].isin(CONTEXT_SYMBOLS)].reset_index(drop=True)
+    if only_symbols is None:          # a restricted build keeps what it was asked for, eligible or not
+        panel = panel[(pre_rank <= cfg.universe.candidate_pool) | panel["symbol"].isin(CONTEXT_SYMBOLS)].reset_index(drop=True)
+    if pool_only:
+        res.panel = panel
+        return res
 
     # 3c. Strategy states are slow to compute and play no part in the screen, so only surviving names get them.
     pool = daily[daily["symbol"].isin(set(panel["symbol"]))]

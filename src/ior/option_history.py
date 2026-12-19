@@ -133,6 +133,10 @@ def collect(db: Database, md, cfg, day: date, slot: str, now: datetime, clock=ut
     ticks = [r[0] for r in db.conn.execute(
         "SELECT DISTINCT ticker FROM prediction_journal WHERE session_date=? AND role='champion' AND kind='premarket' "
         "ORDER BY vol_rank", (str(day),))]
+    # On-demand predictions made before the open are scored with the same reference contracts.
+    ticks += [r[0] for r in db.conn.execute(
+        "SELECT DISTINCT j.ticker FROM prediction_journal j JOIN manual_predictions m ON m.prediction_id=j.prediction_id "
+        "WHERE j.session_date=? AND j.role='manual' AND m.learning_eligible=1 ORDER BY j.ticker", (str(day),)) if r[0] not in ticks]
     done = {r[0] for r in db.conn.execute("SELECT ticker FROM option_surface_daily WHERE session_date=? AND slot=?", (str(day), slot))}
     stats = {"names": len(ticks), "stored": 0, "contracts": 0, "unavailable": 0}
     todo = [t for t in ticks if t not in done]
@@ -189,7 +193,8 @@ def evaluate(db: Database, cfg, now: Optional[datetime] = None) -> Dict[str, int
     if start is None:
         return stats
     pend = db.conn.execute(
-        "SELECT prediction_id, session_date, ticker FROM prediction_journal j WHERE role='champion' AND kind='premarket' "
+        "SELECT prediction_id, session_date, ticker FROM prediction_journal j WHERE ((role='champion' AND kind='premarket') "
+        "OR (role='manual' AND kind='manual')) "
         "AND session_date >= ? AND NOT EXISTS (SELECT 1 FROM option_outcomes o WHERE o.prediction_id=j.prediction_id)", (start,)).fetchall()
     fee, rule = cfg.options.commission_per_contract, rule_text(cfg)
     rows = []
@@ -243,7 +248,7 @@ def summary(db: Database) -> Dict[str, Any]:
     from .stats import block_bootstrap_mean
     df = pd.read_sql_query(
         "SELECT o.*, j.session_date, j.ticker, j.classification, j.direction_signal FROM option_outcomes o "
-        "JOIN prediction_journal j USING (prediction_id)", db.conn)
+        "JOIN prediction_journal j USING (prediction_id) WHERE j.kind='premarket'", db.conn)
     out: Dict[str, Any] = {"days_collected": db.conn.execute("SELECT COUNT(DISTINCT session_date) FROM option_surface_daily").fetchone()[0],
                            "evaluated": int((df["status"] == "evaluated").sum()), "missing": int((df["status"] == "missing").sum()),
                            "feeds": sorted(df["feed"].dropna().unique().tolist()), "groups": [],

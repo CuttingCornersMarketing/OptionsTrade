@@ -148,6 +148,12 @@ is more than 14 days old (`schedule.stale_model_warn_days`). Run one by hand wit
 data is missing the report is marked **INCOMPLETE** with no rows — yesterday's picks are never carried forward.
 Provider calls are rate-limited with retry/backoff and `Retry-After`; failures become `unavailable` statuses.
 
+## On-demand research
+
+Search any US stock, ETF, index or currency pair at `/research` and run the same model that makes the Top 50 on it.
+Forecasts are journaled separately (`kind='manual'`), scored automatically and shown at `/research/history`. Details,
+settings and limits: [docs/ON_DEMAND_RESEARCH.md](docs/ON_DEMAND_RESEARCH.md).
+
 ## Phone notifications (ntfy)
 
 Each published report can be pushed to your phone with [ntfy](https://ntfy.sh):

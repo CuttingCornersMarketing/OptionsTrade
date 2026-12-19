@@ -8,6 +8,8 @@ Plan for the session S that follows `now` (weekends/holidays included):
   option quotes      open + 15 minutes and close - 15 minutes (see option_history.py)
   post_open          optional, open + N minutes
   retrain            weekly, while the market is closed (default Saturday 9:00 ET onward, through Sunday)
+  research           on-demand requests and the watchlist, whenever nothing scheduled is due (not in the 15 minutes
+                     before the premarket build); the instrument catalog is refreshed daily
 Jobs are idempotent (jobs table) and publication is unique per (session, kind).
 """
 from __future__ import annotations
@@ -203,6 +205,55 @@ class Runner:
         self.p.publish(report)
         return "published"
 
+    def research_tick(self, now: Optional[datetime] = None) -> Optional[str]:
+        """Run one queued research request (or queue the watchlist). Never during the run-up to the premarket build."""
+        from . import instruments, ondemand
+        oc = self.cfg.ondemand
+        if not oc.enabled:
+            return None
+        now = now or self.clock()
+        s = next_session_after(now)
+        cut = cutoff_for(s.day, self.cfg.schedule.publish_minutes_before_open)
+        pub = s.publish_time(self.cfg.schedule.publish_minutes_before_open)
+        if cut - timedelta(minutes=oc.quiet_minutes_before_cutoff) <= now < pub + timedelta(minutes=2):
+            return None
+        db = self.p.db
+        age = instruments.catalog_age_hours(db)
+        if age is None or age > 24:
+            try:
+                n = instruments.refresh_catalog(db, self.p.md, getattr(self.p.fx, "configured", True))
+                log.info("instrument catalog refreshed: %s", n)
+            except Exception:
+                log.exception("instrument catalog refresh failed")
+        today = now.astimezone(ET).date()
+        try:
+            st = session(today)
+        except ValueError:
+            st = None
+        if st is not None and db.publication(str(today), "premarket") and now < st.open_utc:
+            for iid in ondemand.watchlist(db):          # researched from the same snapshot as the Top 50
+                seen = db.conn.execute("SELECT 1 FROM research_requests WHERE instrument_id=? AND origin='watchlist' AND requested_at>=?",
+                                       (iid, cut_today(today, self.cfg).isoformat())).fetchone()
+                if not seen:
+                    try:
+                        ondemand.submit(db, self.cfg, iid, origin="watchlist", horizon="all", now=now)
+                    except Exception as e:
+                        log.warning("watchlist item %s not queued: %s", iid, e)
+        rid = ondemand.next_queued(db, now)
+        if rid is None:
+            return None
+        try:
+            ondemand.Researcher(self.p).run(rid, now)
+            return "research"
+        except Exception:
+            return "research_failed"
+
+    def has_queued_research(self) -> bool:
+        try:
+            return self.p.db.conn.execute("SELECT 1 FROM research_requests WHERE status='queued' LIMIT 1").fetchone() is not None
+        except Exception:
+            return False
+
     def forever(self, poll_seconds: int = 30) -> None:  # pragma: no cover - long-running loop
         while True:
             now = self.clock()
@@ -213,8 +264,17 @@ class Runner:
                 if cut <= now < pub and not self.p.db.publication(str(s.day), "premarket"):
                     log.info("building premarket report for %s", s.day)
                     self.wait_and_publish(s.day)
-                else:
-                    self.run_once()
+                elif self.run_once() is None:
+                    self.research_tick(now)
             except Exception:
                 log.exception("scheduler iteration failed; will retry")
-            self.sleep(poll_seconds)
+            waited = 0
+            while waited < poll_seconds:            # a new research request starts within about 3 seconds
+                self.sleep(3)
+                waited += 3
+                if self.has_queued_research():
+                    break
+
+
+def cut_today(d: date, cfg: Settings) -> datetime:
+    return cutoff_for(d, cfg.schedule.publish_minutes_before_open)

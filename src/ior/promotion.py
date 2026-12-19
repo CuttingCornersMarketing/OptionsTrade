@@ -37,7 +37,8 @@ def _data_end(m: FittedModel) -> str:
 
 
 def decide_promotion(champion: Optional[FittedModel], challengers: List[FittedModel], holdout: pd.DataFrame,
-                     rc, session_date: date, shadow: Optional[Dict[str, Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+                     rc, session_date: date, shadow: Optional[Dict[str, Dict[str, Any]]] = None,
+                     manual: Optional[Dict[str, Dict[str, Any]]] = None, oc=None) -> List[Dict[str, Any]]:
     """Return one decision per challenger: {"version", "promote": bool, "rules": {...}, "metrics": {...}}.
     At most one challenger is promoted (the best holdout log loss among those that pass)."""
     ho = holdout.dropna(subset=["label"])
@@ -76,9 +77,17 @@ def decide_promotion(champion: Optional[FittedModel], challengers: List[FittedMo
             rules["shadow_sessions_ok"] = bool(sh.get("sessions", 0) >= rc.require_shadow_sessions)
             d = (sh.get("diff_daily") or {}).get("mean")
             rules["shadow_not_worse"] = bool(d is not None and np.isfinite(d) and d <= rc.shadow_max_logloss_increase)
+        # On-demand research is a second population. It can only block a promotion, never cause one, and only once
+        # enough of it has matured: a challenger that is better on the Top 50 but clearly worse there is not promoted.
+        mc = (manual or {}).get(ch.version) or {}
+        metrics["manual"] = mc
+        if oc is not None and mc.get("n", 0) >= oc.min_manual_for_promotion:
+            d = (mc.get("diff_daily") or {}).get("mean")
+            rules["manual_not_worse"] = bool(d is not None and np.isfinite(d) and d <= oc.manual_max_logloss_increase)
         promote = (rules["enough_holdout"] and (rules["significantly_better"] or rules["noninferior_and_champion_stale"])
                    and rules["calibration_ok"] and rules["coverage_ok"]
-                   and rules.get("shadow_sessions_ok", True) and rules.get("shadow_not_worse", True))
+                   and rules.get("shadow_sessions_ok", True) and rules.get("shadow_not_worse", True)
+                   and rules.get("manual_not_worse", True))
         out.append({"version": ch.version, "promote": bool(promote), "rules": rules, "metrics": metrics,
                     "basis": "holdout log loss vs champion on identical rows (block bootstrap over days)"})
     winners = [d for d in out if d["promote"]]

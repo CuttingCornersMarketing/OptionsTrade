@@ -29,7 +29,7 @@ OPTION_NOT_EVALUABLE = ("historical option bid/ask quotes are not available from
 
 def _pending(db: Database, upto: date, reevaluate: bool = False) -> pd.DataFrame:
     q = """SELECT j.* FROM prediction_journal j
-           WHERE j.session_date <= ? AND j.kind = 'premarket' AND j.role != 'horizon'"""
+           WHERE j.session_date <= ? AND j.kind IN ('premarket', 'manual') AND j.role != 'horizon'"""
     if not reevaluate:
         q += " AND NOT EXISTS (SELECT 1 FROM prediction_outcomes o WHERE o.prediction_id = j.prediction_id)"
     return pd.read_sql_query(q, db.conn, params=[str(upto)])
@@ -114,13 +114,13 @@ def evaluate(db: Database, md, cfg, now: Optional[datetime] = None, reevaluate: 
                 if j["expected_move_pct"] is not None and np.isfinite(j["expected_move_pct"]):
                     out["magnitude_error"] = abs(float(j["expected_move_pct"]) - out["oc_ret"] * 100)
             snap = json.loads(j["option_snapshot"]) if j["option_snapshot"] else None
-            if j["role"] != "champion":
+            if j["role"] not in ("champion", "manual"):
                 opt_status, opt_detail = "not_applicable", "shadow prediction (no contract selected)"
             elif not snap or not snap.get("legs"):
                 opt_status, opt_detail = "no_contract", (snap or {}).get("reason") or "no evaluation contract selected"
             else:
                 opt_status, opt_detail = "not_evaluable", OPTION_NOT_EVALUABLE
-            if j["role"] == "champion" and db.conn.execute(
+            if j["role"] in ("champion", "manual") and db.conn.execute(
                     "SELECT 1 FROM option_outcomes WHERE prediction_id=? AND status='evaluated' LIMIT 1", (j["prediction_id"],)).fetchone():
                 opt_status = "reference_evaluated"
                 opt_detail = "reference call and put scored from collected quotes; see option_outcomes"
@@ -140,16 +140,17 @@ def evaluate(db: Database, md, cfg, now: Optional[datetime] = None, reevaluate: 
     return stats
 
 
-def joined(db: Database, role: Optional[str] = None) -> pd.DataFrame:
-    """Journal rows with their latest outcome revision (outcome columns are NaN while pending)."""
+def joined(db: Database, role: Optional[str] = None, kind: str = "premarket") -> pd.DataFrame:
+    """Journal rows with their latest outcome revision (outcome columns are NaN while pending). kind='premarket' is the
+    Top 50 population; kind='manual' is on-demand research, kept apart."""
     q = """SELECT j.*, o.status AS outcome_status, o.missing_reason, o.label, o.oc_ret, o.gap_ret, o.mfe, o.mae,
                   o.realized_vol, o.direction_hit, o.abstain_correct, o.magnitude_error, o.option_status,
                   o.likely_causes, o.revision
            FROM prediction_journal j
            LEFT JOIN prediction_outcomes o ON o.prediction_id = j.prediction_id
              AND o.revision = (SELECT MAX(revision) FROM prediction_outcomes o2 WHERE o2.prediction_id = j.prediction_id)
-           WHERE j.kind = 'premarket'"""
-    args: List[Any] = []
+           WHERE j.kind = ?"""
+    args: List[Any] = [kind]
     if role:
         q += " AND j.role = ?"
         args.append(role)

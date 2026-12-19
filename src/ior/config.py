@@ -212,6 +212,24 @@ class ResearchConfig:
 
 
 @dataclass
+class OnDemandConfig:
+    """Manual research requests (ondemand.py). All providers in use are free; the limits protect their quotas."""
+    enabled: bool = True
+    max_requests_per_hour: int = 30            # new diagnostics (cached answers do not count)
+    max_requests_per_day: int = 150
+    cache_minutes: int = 30                    # a repeat search within this time returns the stored report
+    early_snapshot_minutes: int = 60           # earliest model run before the scheduled data cutoff
+    quiet_minutes_before_cutoff: int = 15      # no research jobs start this close to the premarket build
+    news_lookback_days: int = 90
+    intraday_lookback_days: int = 10           # 5-minute bars used for the multi-timeframe view
+    fx_history_days: int = 120
+    iv_history_min_sessions: int = 20          # IV rank/percentile need this many collected sessions
+    min_manual_for_promotion: int = 100        # matured manual predictions before they can block a promotion
+    manual_max_logloss_increase: float = 0.02
+    monthly_budget_usd: float = 0.0            # no paid source is used; anything that would cost money stays off
+
+
+@dataclass
 class Settings:
     data_mode: str = "fixtures"
     db_path: str = "./var/ior.sqlite3"
@@ -228,6 +246,7 @@ class Settings:
     backtest: BacktestConfig = field(default_factory=BacktestConfig)
     opening_range: OpeningRangeConfig = field(default_factory=OpeningRangeConfig)
     research: ResearchConfig = field(default_factory=ResearchConfig)
+    ondemand: OnDemandConfig = field(default_factory=OnDemandConfig)
     notify_channel: str = "stdout"
 
     def to_dict(self) -> Dict[str, Any]:

@@ -53,8 +53,10 @@ def _news(row: Dict[str, Any]) -> Dict[str, Any]:
 def record(db: Database, report: Dict[str, Any], features: Optional[pd.DataFrame], feature_cols: List[str],
            contributions: Optional[Dict[str, List[Dict[str, float]]]] = None,
            shadow: Optional[List[Dict[str, Any]]] = None, horizon: str = "session_open_to_close",
-           assumptions: Optional[Dict[str, Any]] = None, horizons: Optional[List[Dict[str, Any]]] = None) -> int:
+           assumptions: Optional[Dict[str, Any]] = None, horizons: Optional[List[Dict[str, Any]]] = None,
+           main_role: str = "champion") -> int:
     """Journal every row of a published premarket report (CALL, PUT and NO TRADE), plus challenger shadow rows.
+    On-demand research passes kind='manual' reports and main_role='manual', so its rows never mix with the Top 50.
 
     features: DataFrame aligned with report["rows"] (same order), holding the model's input columns.
     contributions: {"champion": [per-row source dict], "<challenger version>": [...]}
@@ -81,9 +83,9 @@ def record(db: Database, report: Dict[str, Any], features: Optional[pd.DataFrame
             (prediction_id(report["report_id"], r["ticker"], role, version), report["report_id"],
              report["session_date"], report["kind"], role, horizon, now, report["data_cutoff"], r["ticker"],
              r.get("vol_rank"), r.get("premarket_last"), r.get("prior_close"), cls, dsig, pu, pdn, prg, emove,
-             version, r.get("data_quality"), r.get("reason") if role == "champion" else None,
+             version, r.get("data_quality"), r.get("reason") if role in ("champion", "manual") else None,
              json.dumps(feats, default=str), json.dumps(contrib or {}, default=str),
-             json.dumps(_option_snapshot(r), default=str) if role == "champion" else None,
+             json.dumps(_option_snapshot(r), default=str) if role in ("champion", "manual") else None,
              json.dumps(_news(r), default=str), json.dumps(base_assume, default=str), h))
         return cur.rowcount
 
@@ -95,7 +97,7 @@ def record(db: Database, report: Dict[str, Any], features: Optional[pd.DataFrame
         champ = contributions.get("champion") or [{} for _ in rows]
         for i, r in enumerate(rows):
             feats = feat_records[i] if feat_records else {"_note": "features unavailable (report rebuilt after restart)"}
-            n += _insert(c, "champion", report["model_version"], r, feats, champ[i] if i < len(champ) else {},
+            n += _insert(c, main_role, report["model_version"], r, feats, champ[i] if i < len(champ) else {},
                          r["signal"], r["direction_signal"], r["prob_up"], r["prob_down"], r["prob_range"],
                          r.get("expected_move_pct"))
         by_ticker = {r["ticker"]: (i, r) for i, r in enumerate(rows)}

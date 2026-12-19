@@ -503,7 +503,20 @@ class Pipeline:
                 ho = data[data["date"].isin(set(win["holdout"]))]
                 jd = joined(self.db)
                 shadow = {c.version: compare_roles(jd, champion.version, c.version) for c in prev} if champion else {}
-                decisions = promotion.decide_promotion(champion, prev, ho, rc, session_date, shadow)
+                manual = {}
+                if champion:
+                    try:
+                        from .ondemand import manual_population
+                        mp = manual_population(self.db)
+                        if len(mp):
+                            mp = mp[(mp["learning_eligible"] == 1) & ~mp["in_top50"]]
+                            ch_rows = joined(self.db, "challenger", kind="manual")
+                            both = pd.concat([mp.assign(role="champion"), ch_rows], ignore_index=True)
+                            manual = {c.version: compare_roles(both, champion.version, c.version) for c in prev}
+                    except Exception:
+                        log.exception("manual-research comparison failed; promotion uses the Top 50 rules only")
+                decisions = promotion.decide_promotion(champion, prev, ho, rc, session_date, shadow, manual,
+                                                       self.cfg.ondemand)
                 for dcs in decisions:
                     self.store.add_event(dcs["version"], "promoted" if dcs["promote"] else "rejected",
                                          str(session_date) if dcs["promote"] else None, dcs)
@@ -807,6 +820,12 @@ class Pipeline:
         if pr.panel.empty or model is None:
             return self._incomplete(base, warnings, model)
         ranked = screen_and_rank(pr.panel, self.md, cfg)
+        if kind == "premarket" and cfg.ondemand.enabled:
+            try:                     # on-demand research reads who was in the model's population today
+                from .ondemand import save_pool
+                save_pool(cfg, d, pr.panel, ranked)
+            except Exception:
+                log.exception("could not save the volatility pool for on-demand research")
         top = ranked[ranked["in_top"]].sort_values("vol_rank").reset_index(drop=True)
         if top.empty:
             warnings.append("CRITICAL: no symbols passed the data and liquidity checks")
@@ -821,118 +840,9 @@ class Pipeline:
         macro_today = [f"{e['event']} {e['time_et']} ET" for _, e in pr.macro.iterrows() if e["date"] == d] if len(pr.macro) else []
         news_status = pr.news_status.get(d, SourceStatus.UNAVAILABLE)
         fx_ok = pr.fx_status.get(d) == SourceStatus.OK
-        rows = []
-        for i, r in top.iterrows():
-            pu, pdn, prg = (float(x) for x in p[i])
-            dsig = str(direction[i])
-            dq, dq_notes = "ok", []
-            if not r["bars_current"]:
-                dq, dq_notes = "bad", ["daily bars stale"]
-            if not r["premarket_ok"]:
-                dq = "bad"
-                dq_notes.append("no premarket data by cutoff")
-            if news_status != SourceStatus.OK:
-                dq = "degraded" if dq == "ok" else dq
-                dq_notes.append("news feed unavailable")
-            if not fx_ok:
-                dq = "degraded" if dq == "ok" else dq
-                dq_notes.append("forex unavailable")
-            reason_bits = []
-            signal = dsig
-            if dsig == "NO TRADE":
-                top_p = max(pu, pdn)
-                if top_p < model.min_prob:
-                    reason_bits.append(f"weak signal: max(P up, P down) {top_p:.2f} < threshold {model.min_prob:.2f}")
-                else:
-                    reason_bits.append(f"conflicting signal: |P up − P down| {abs(pu - pdn):.2f} < margin {model.min_margin:.2f}")
-            else:
-                pp, po = (pu, pdn) if dsig == "CALL" else (pdn, pu)
-                reason_bits.append(f"{dsig}: P({'up' if dsig == 'CALL' else 'down'}) {pp:.2f} ≥ {model.min_prob:.2f} and exceeds the opposite by {pp - po:.2f} ≥ {model.min_margin:.2f}")
-            if dq == "bad" and signal != "NO TRADE":
-                signal = "NO TRADE"
-                reason_bits.append("vetoed: stale/missing data (" + ", ".join(dq_notes) + ")")
-            if r.get("options_liquidity") == "insufficient" and signal != "NO TRADE":
-                signal = "NO TRADE"
-                reason_bits.append("vetoed: insufficient options liquidity")
-            sup = expl[i]["toward_up"] if dsig != "PUT" else expl[i]["toward_down"]
-            opp = expl[i]["toward_down"] if dsig != "PUT" else expl[i]["toward_up"]
-            drivers = {"supporting": [FEATURE_LABELS.get(f, f) for f, _ in sup], "opposing": [FEATURE_LABELS.get(f, f) for f, _ in opp]}
-            if drivers["supporting"]:
-                reason_bits.append("for: " + ", ".join(drivers["supporting"]))
-            if drivers["opposing"]:
-                reason_bits.append("against: " + ", ".join(drivers["opposing"]))
-            # options -----------------------------------------------------------
-            move_mag = float(r["rv20"] / np.sqrt(252) * 0.75) if pd.notna(r["rv20"]) else 0.01
-            opt: Dict[str, Any] = {"decision": "n/a", "reason": "no directional signal", "candidate": None,
-                                   "selection_criteria": SELECTION_CRITERIA}
-            qstatus = "n/a"
-            if signal in ("CALL", "PUT"):
-                ch = self.md.option_chain(r["symbol"], min(now, cutoff))
-                self.db.log_provenance(str(d), ch.prov)
-                if ch.prov.status != SourceStatus.OK or ch.data.empty:
-                    opt = {"decision": "PROVISIONAL", "reason": f"no reference option quotes ({ch.prov.detail or ch.prov.status.value}); "
-                           "contract to be selected after the open by the criteria", "candidate": None, "selection_criteria": SELECTION_CRITERIA}
-                    qstatus = QuoteStatus.MISSING.value
-                else:
-                    cands = build_candidates(ch.data, signal, float(r["pm_last"]), {"up": pu, "down": pdn, "range": prg},
-                                             move_mag, sess, min(now, cutoff), cfg.options)
-                    opt = choose(cands, iv_check(ch.data, float(r["pm_last"]), move_mag, sess, cfg.options), cfg.options)
-                    opt["selection_criteria"] = SELECTION_CRITERIA
-                    opt["reference_quotes"] = {"feed": ch.prov.feed, "as_of": ch.prov.as_of.isoformat() if ch.prov.as_of else None,
-                                               "note": "reference quotes only; fresh real-time quotes required to act"}
-                    qstatus = (opt.get("candidate") or (opt.get("alternatives") or [{}])[0] or {}).get("legs", [{}])[0].get("quote_status", "missing") \
-                        if (opt.get("candidate") or opt.get("alternatives")) else "missing"
-                    if opt["decision"] == "NO TRADE":
-                        signal = "NO TRADE"
-                        reason_bits.append("contract check failed: " + opt["reason"])
-                    else:
-                        c = opt["candidate"]
-                        reason_bits.append(f"options: {c['structure']} ({opt['decision'].lower()}), est. ${c['expected_pnl']:+.0f} vs max loss ${c['max_loss']:.0f}")
-                    ivc = opt.get("iv_check")
-                    if ivc:
-                        reason_bits.append(f"options priced {ivc['regime']}: implied move {ivc['implied_move_pct']:.2f}% vs expected "
-                                           f"{ivc['expected_move_pct']:.2f}% (x{ivc['ratio']:.2f})")
-                    if opt.get("iv_tiebreak"):
-                        reason_bits.append(opt["iv_tiebreak"])
-            srows = _strategy_rows(r, names)
-            clusters = _clusters(srows)
-            scheduled = list(macro_today)
-            risks = []
-            if r.get("earn_today_amc"):
-                risks.append("earnings after today's close")
-                scheduled.append("earnings after close")
-            if r.get("earn_today"):
-                risks.append("earnings released before the open")
-            notes = filing_notes(r, d)
-            risks += notes
-            scheduled += [x for x in notes if x.startswith("earnings")]
-            if abs(r["gap_pct"]) > 3 * r["rv20"] / np.sqrt(252):
-                risks.append(f"large premarket gap ({r['gap_pct'] * 100:+.1f}%)")
-            if macro_today:
-                risks.append("scheduled macro event: " + ", ".join(macro_today))
-            if sess.early_close:
-                risks.append("early close (1:00 p.m. ET)")
-            risks += dq_notes
-            fdir = 1 if dsig == "CALL" else -1 if dsig == "PUT" else 0
-            news = summarize(pr.news_by_key.get((r["symbol"], d), []), fdir, news_status, scheduled)
-            rows.append({
-                "vol_rank": int(r["vol_rank"]), "ticker": r["symbol"], "company": r["name"], "exchange": r["exchange"],
-                "sector": r["sector"], "index_tags": list(r["index_tags"]), "large_cap": bool(r["large_cap"]),
-                "market_cap": float(r["market_cap"]) if pd.notna(r["market_cap"]) else None,
-                "signal": signal, "direction_signal": dsig,
-                "prob_up": round(pu, 4), "prob_down": round(pdn, 4), "prob_range": round(prg, 4),
-                "directional_confidence": round(abs(pu - pdn), 4),
-                "expected_move_pct": round(float(emove[i]) * 100, 3), "_move_mag": move_mag,
-                "vol_score": round(float(r["vol_score"]), 4), "rv20": round(float(r["rv20"]), 4),
-                "atr14_pct": round(float(r["atr14_pct"]) * 100, 3), "premarket_gap_pct": round(float(r["gap_pct"]) * 100, 3),
-                "premarket_last": float(r["pm_last"]), "prior_close": float(r["close"]),
-                "options_liquidity": r.get("options_liquidity"),
-                "strategy_signals": srows, "overlap_clusters": clusters,
-                "independent_evidence": sum(1 for c in clusters if c),
-                "model_drivers": drivers, "news": news, "options": opt, "quote_status": qstatus,
-                "setup_quality": (opt.get("candidate") or {}).get("quality"),
-                "data_quality": dq, "major_risks": risks, "reason": "; ".join(reason_bits),
-            })
+        ctx = {"names": names, "macro_today": macro_today, "news_status": news_status, "fx_ok": fx_ok,
+               "news_by_key": pr.news_by_key, "sess": sess, "now": now, "cutoff": cutoff, "d": d}
+        rows = [self._row(r, i, p, direction, expl, emove, model, ctx) for i, r in top.iterrows()]
         counts = {k: sum(1 for x in rows if x["signal"] == k) for k in ("CALL", "PUT", "NO TRADE")}
         fx_ctx = {}
         if fx_ok and len(top):
@@ -962,6 +872,124 @@ class Pipeline:
         if kind == "premarket" and cfg.research.journal_enabled:
             self._stash_journal_context(rep, top, model, ranked, pr.universe_counts.get(d))
         return rep
+
+    def _row(self, r: pd.Series, i: int, p: np.ndarray, direction: np.ndarray, expl: List[Dict[str, Any]],
+             emove: np.ndarray, model: FittedModel, ctx: Dict[str, Any]) -> Dict[str, Any]:
+        """One forecast row: probabilities, decision, vetoes, reference contract, drivers, news and risks. Shared by the
+        Top 50 report and on-demand research, so the same inputs and model always give the same row."""
+        cfg = self.cfg
+        names, macro_today, news_status, fx_ok = ctx["names"], ctx["macro_today"], ctx["news_status"], ctx["fx_ok"]
+        sess, now, cutoff, d = ctx["sess"], ctx["now"], ctx["cutoff"], ctx["d"]
+        pu, pdn, prg = (float(x) for x in p[i])
+        dsig = str(direction[i])
+        dq, dq_notes = "ok", []
+        if not r["bars_current"]:
+            dq, dq_notes = "bad", ["daily bars stale"]
+        if not r["premarket_ok"]:
+            dq = "bad"
+            dq_notes.append("no premarket data by cutoff")
+        if news_status != SourceStatus.OK:
+            dq = "degraded" if dq == "ok" else dq
+            dq_notes.append("news feed unavailable")
+        if not fx_ok:
+            dq = "degraded" if dq == "ok" else dq
+            dq_notes.append("forex unavailable")
+        reason_bits = []
+        signal = dsig
+        if dsig == "NO TRADE":
+            top_p = max(pu, pdn)
+            if top_p < model.min_prob:
+                reason_bits.append(f"weak signal: max(P up, P down) {top_p:.2f} < threshold {model.min_prob:.2f}")
+            else:
+                reason_bits.append(f"conflicting signal: |P up − P down| {abs(pu - pdn):.2f} < margin {model.min_margin:.2f}")
+        else:
+            pp, po = (pu, pdn) if dsig == "CALL" else (pdn, pu)
+            reason_bits.append(f"{dsig}: P({'up' if dsig == 'CALL' else 'down'}) {pp:.2f} ≥ {model.min_prob:.2f} and exceeds the opposite by {pp - po:.2f} ≥ {model.min_margin:.2f}")
+        if dq == "bad" and signal != "NO TRADE":
+            signal = "NO TRADE"
+            reason_bits.append("vetoed: stale/missing data (" + ", ".join(dq_notes) + ")")
+        if r.get("options_liquidity") == "insufficient" and signal != "NO TRADE":
+            signal = "NO TRADE"
+            reason_bits.append("vetoed: insufficient options liquidity")
+        sup = expl[i]["toward_up"] if dsig != "PUT" else expl[i]["toward_down"]
+        opp = expl[i]["toward_down"] if dsig != "PUT" else expl[i]["toward_up"]
+        drivers = {"supporting": [FEATURE_LABELS.get(f, f) for f, _ in sup], "opposing": [FEATURE_LABELS.get(f, f) for f, _ in opp]}
+        if drivers["supporting"]:
+            reason_bits.append("for: " + ", ".join(drivers["supporting"]))
+        if drivers["opposing"]:
+            reason_bits.append("against: " + ", ".join(drivers["opposing"]))
+        # options -----------------------------------------------------------
+        move_mag = float(r["rv20"] / np.sqrt(252) * 0.75) if pd.notna(r["rv20"]) else 0.01
+        opt: Dict[str, Any] = {"decision": "n/a", "reason": "no directional signal", "candidate": None,
+                               "selection_criteria": SELECTION_CRITERIA}
+        qstatus = "n/a"
+        if signal in ("CALL", "PUT"):
+            ch = self.md.option_chain(r["symbol"], min(now, cutoff))
+            self.db.log_provenance(str(d), ch.prov)
+            if ch.prov.status != SourceStatus.OK or ch.data.empty:
+                opt = {"decision": "PROVISIONAL", "reason": f"no reference option quotes ({ch.prov.detail or ch.prov.status.value}); "
+                       "contract to be selected after the open by the criteria", "candidate": None, "selection_criteria": SELECTION_CRITERIA}
+                qstatus = QuoteStatus.MISSING.value
+            else:
+                cands = build_candidates(ch.data, signal, float(r["pm_last"]), {"up": pu, "down": pdn, "range": prg},
+                                         move_mag, sess, min(now, cutoff), cfg.options)
+                opt = choose(cands, iv_check(ch.data, float(r["pm_last"]), move_mag, sess, cfg.options), cfg.options)
+                opt["selection_criteria"] = SELECTION_CRITERIA
+                opt["reference_quotes"] = {"feed": ch.prov.feed, "as_of": ch.prov.as_of.isoformat() if ch.prov.as_of else None,
+                                           "note": "reference quotes only; fresh real-time quotes required to act"}
+                qstatus = (opt.get("candidate") or (opt.get("alternatives") or [{}])[0] or {}).get("legs", [{}])[0].get("quote_status", "missing") \
+                    if (opt.get("candidate") or opt.get("alternatives")) else "missing"
+                if opt["decision"] == "NO TRADE":
+                    signal = "NO TRADE"
+                    reason_bits.append("contract check failed: " + opt["reason"])
+                else:
+                    c = opt["candidate"]
+                    reason_bits.append(f"options: {c['structure']} ({opt['decision'].lower()}), est. ${c['expected_pnl']:+.0f} vs max loss ${c['max_loss']:.0f}")
+                ivc = opt.get("iv_check")
+                if ivc:
+                    reason_bits.append(f"options priced {ivc['regime']}: implied move {ivc['implied_move_pct']:.2f}% vs expected "
+                                       f"{ivc['expected_move_pct']:.2f}% (x{ivc['ratio']:.2f})")
+                if opt.get("iv_tiebreak"):
+                    reason_bits.append(opt["iv_tiebreak"])
+        srows = _strategy_rows(r, names)
+        clusters = _clusters(srows)
+        scheduled = list(macro_today)
+        risks = []
+        if r.get("earn_today_amc"):
+            risks.append("earnings after today's close")
+            scheduled.append("earnings after close")
+        if r.get("earn_today"):
+            risks.append("earnings released before the open")
+        notes = filing_notes(r, d)
+        risks += notes
+        scheduled += [x for x in notes if x.startswith("earnings")]
+        if abs(r["gap_pct"]) > 3 * r["rv20"] / np.sqrt(252):
+            risks.append(f"large premarket gap ({r['gap_pct'] * 100:+.1f}%)")
+        if macro_today:
+            risks.append("scheduled macro event: " + ", ".join(macro_today))
+        if sess.early_close:
+            risks.append("early close (1:00 p.m. ET)")
+        risks += dq_notes
+        fdir = 1 if dsig == "CALL" else -1 if dsig == "PUT" else 0
+        news = summarize(ctx["news_by_key"].get((r["symbol"], d), []), fdir, news_status, scheduled)
+        return {
+            "vol_rank": int(r["vol_rank"]) if pd.notna(r["vol_rank"]) else None, "ticker": r["symbol"], "company": r["name"], "exchange": r["exchange"],
+            "sector": r["sector"], "index_tags": list(r["index_tags"]), "large_cap": bool(r["large_cap"]),
+            "market_cap": float(r["market_cap"]) if pd.notna(r["market_cap"]) else None,
+            "signal": signal, "direction_signal": dsig,
+            "prob_up": round(pu, 4), "prob_down": round(pdn, 4), "prob_range": round(prg, 4),
+            "directional_confidence": round(abs(pu - pdn), 4),
+            "expected_move_pct": round(float(emove[i]) * 100, 3), "_move_mag": move_mag,
+            "vol_score": round(float(r["vol_score"]), 4) if pd.notna(r["vol_score"]) else None, "rv20": round(float(r["rv20"]), 4),
+            "atr14_pct": round(float(r["atr14_pct"]) * 100, 3), "premarket_gap_pct": round(float(r["gap_pct"]) * 100, 3),
+            "premarket_last": float(r["pm_last"]), "prior_close": float(r["close"]),
+            "options_liquidity": r.get("options_liquidity"),
+            "strategy_signals": srows, "overlap_clusters": clusters,
+            "independent_evidence": sum(1 for c in clusters if c),
+            "model_drivers": drivers, "news": news, "options": opt, "quote_status": qstatus,
+            "setup_quality": (opt.get("candidate") or {}).get("quality"),
+            "data_quality": dq, "major_risks": risks, "reason": "; ".join(reason_bits),
+        }
 
     def _stash_journal_context(self, rep: Dict[str, Any], top: pd.DataFrame, model: FittedModel,
                                ranked: pd.DataFrame, universe_counts: Optional[Dict[str, int]]) -> None:
