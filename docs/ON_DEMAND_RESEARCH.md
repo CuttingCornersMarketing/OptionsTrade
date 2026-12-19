@@ -147,3 +147,15 @@ Data allowance the morning report needs.
 * A language-model summary: not added (would need an API key and paid usage); the summary is written from the model's
   own numbers.
 * SHAP values: the report uses the model's existing per-group attribution (change in P(up) − P(down) per input group).
+
+## Move size against option prices (2026-12-19)
+
+`implied_test.py` asks whether the horizon models' move-size forecasts beat what option prices already expect. For each
+matured Top 50 horizon forecast with option data collected that session, the model's chance of a big move
+(P(up) + P(down)) is compared with the chance implied by 30-day IV under a normal distribution, using the same
+threshold the horizon labels use (0.4 × 20-day volatility, scaled to the horizon). The verdict, fixed in advance, is on
+the 5-session horizon: daily Brier score difference, block bootstrap over days, 95% interval above zero (model better)
+or below (options better). Log loss and AUC are reported too. No verdict before 20 sessions and 300 matured forecasts
+(`research.implied_test_min_sessions`, `implied_test_min_rows`). Option prices for past dates cannot be downloaded, so the
+test uses only quotes this server collects (since 2026-12-16); the IV snapshot is taken 15 minutes after the open, which
+slightly favours the options. Runs with the weekly retrain, `ior study implied`, and the Lab ("Move vs options").

@@ -189,6 +189,24 @@ def candidates_section(db: Database) -> str:
     return "".join(out)
 
 
+def implied_section(db: Database) -> str:
+    from . import implied_test
+    from .config import ResearchConfig
+    r = implied_test.run(db, ResearchConfig())
+    out = ["<h2 id='implied'>Move size: model against option prices</h2>",
+           "<p class='muted'>Option prices already contain the market's estimate of how much a stock will move. The horizon models "
+           "can predict move size, but that only matters if they do it better than option prices. For each matured Top 50 forecast "
+           "with collected option data, both give a chance of a big move; lower Brier score is better, and AUC (0.5 = no ranking "
+           "ability) ignores calibration. Option prices for past dates cannot be downloaded, so this grows one session at a time.</p>",
+           f"<p><b>{E(implied_test.plain(r))}</b></p>"]
+    rows = [{"horizon": x["title"], "verdict": x["verdict"], "forecasts": x["with_option_data"], "sessions": x["sessions"],
+             "big-move rate": x.get("big_move_rate"), "Brier model": x.get("brier_model"), "Brier options": x.get("brier_options"),
+             "AUC model": x.get("auc_model"), "AUC options": x.get("auc_options")} for x in r["rows"]]
+    out.append(_table(rows, list(rows[0].keys())))
+    out.append("<p class='muted'>" + E(r["rule"]) + " " + " ".join(E(c) for c in r["caveats"]) + "</p>")
+    return "".join(out)
+
+
 def horizons_section(db: Database) -> str:
     out = ["<h2 id='horizons'>Forecast horizons</h2>",
            "<p class='muted'>Is any horizon more predictable than another? Each has its own model and is compared with always forecasting "
@@ -376,7 +394,7 @@ def page(db: Database) -> str:
              ("Outcomes evaluated", ov["outcomes_matured"]), ("Outcomes missing data", ov["outcomes_missing"]),
              ("Candidates recorded", ov["candidates_recorded"]), ("Attribution runs", ov["attribution_runs"])]
     lc = ov["last_research_cycle"]
-    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("indicators", "Indicators"), ("horizons", "Horizons"), ("performance", "Performance"),
+    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("indicators", "Indicators"), ("horizons", "Horizons"), ("implied", "Move vs options"), ("performance", "Performance"),
                      ("regimes", "Regimes"), ("options", "Options"), ("audit", "Auditor"),
                      ("models", "Models"), ("history", "History"), ("missed", "Missed"), ("funnel", "Funnel"), ("health", "Data health")])
     body = (
@@ -386,7 +404,7 @@ def page(db: Database) -> str:
         f"<p>Champion: <b>{E(ov['champion'] or 'none registered yet (legacy model in use)')}</b>. "
         f"Challengers in shadow: {E(', '.join(ov['challengers']) or 'none')}. "
         f"Last research cycle: {E(str(lc['session_date']) + ' ' + lc['status'] if lc else 'never')}.</p>"
-        + sources_section(db) + candidates_section(db) + horizons_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
+        + sources_section(db) + candidates_section(db) + horizons_section(db) + implied_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
         + funnel_section(db) + health_section(db)
         + "<h2>Not built yet</h2><ul>" + "".join(f"<li>{E(x)}</li>" for x in NOT_BUILT) + "</ul>"
         "<p class='muted'>See docs/UPGRADE_PLAN.md for the plan and what each needs.</p>"

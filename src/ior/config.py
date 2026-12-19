@@ -195,6 +195,8 @@ class ResearchConfig:
     # Other forecast horizons: recorded and scored, never published as CALL or PUT.
     horizons_enabled: bool = True
     horizon_study_enabled: bool = True
+    implied_test_min_sessions: int = 20        # move-size forecast vs option prices: no verdict before this many sessions
+    implied_test_min_rows: int = 300           # ... and this many matured 5-session forecasts with option data
     # Champion / challenger promotion
     challengers_enabled: bool = True
     require_shadow_sessions: int = 3           # matured shadow predictions (sessions) before a challenger can win

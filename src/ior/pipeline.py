@@ -571,6 +571,11 @@ class Pipeline:
                   "attribution_summary": (attr or {}).get("summary"), "dataset": ds_info}
             if rc.horizons_enabled:
                 cp["horizons"] = self.train_horizons(data, win, feats, synthetic)
+                try:
+                    from . import implied_test
+                    cp["implied_move_test"] = implied_test.run(self.db, rc, store=True)["verdict"]
+                except Exception:
+                    log.exception("implied-move test failed")
             self.db.checkpoint_job(job, str(session_date), cp)
             self.db.finish_job(job, str(session_date), True)
             log.info("research cycle for %s: champion %s, new challengers %s, promoted %s", session_date,

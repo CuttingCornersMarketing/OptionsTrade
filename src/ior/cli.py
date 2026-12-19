@@ -105,6 +105,13 @@ def _research_cmd(cfg, args) -> int:
     if args.cmd == "evaluate-outcomes":
         print(pipe.evaluate_outcomes())
         return 0
+    if args.cmd == "study" and args.what == "implied":
+        from . import implied_test
+        r = implied_test.run(db, cfg.research, store=True)
+        print(implied_test.plain(r))
+        for x in r["rows"]:
+            print(_json.dumps(x, default=str))
+        return 0
     if args.cmd == "study":
         from . import attribution, horizons
         from . import strategies as strat_mod
@@ -196,7 +203,7 @@ def main(argv=None) -> int:
     sa.add_argument("--model", default=None, help="logistic | tree (default: same type as the published model)")
     sa.add_argument("--prospective", action="store_true", help="forward check on journaled predictions instead")
     st_ = sub.add_parser("study", help="test candidate indicators and forecast horizons on the saved history")
-    st_.add_argument("what", nargs="?", choices=["indicators", "horizons", "all"], default="all")
+    st_.add_argument("what", nargs="?", choices=["indicators", "horizons", "implied", "all"], default="all")
     md_ = sub.add_parser("models", help="champion/challenger registry")
     md_.add_argument("action", choices=["list", "rollback"])
     md_.add_argument("--reason", default="manual rollback")
