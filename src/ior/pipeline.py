@@ -216,7 +216,19 @@ def _build_days(md, fxsrc, cfg: Settings, days: List[date]) -> Tuple[pd.DataFram
     ranked = screen_and_rank(pr.panel, md, cfg)
     data = attach_labels(md, ranked[ranked["ineligible_reason"] == ""], cfg).dropna(subset=["label"])
     degraded = [d for d in days if SourceStatus.UNAVAILABLE in (pr.news_status.get(d), pr.fx_status.get(d))]
-    return data, degraded
+    short = short_days(data.groupby("date")["symbol"].count().reindex(days, fill_value=0))
+    if short:
+        log.warning("sessions with far fewer labelled names than the days before them, marked for rebuilding: %s",
+                    ", ".join(str(d) for d in short))
+    return data, sorted(set(degraded) | set(short))
+
+
+def short_days(counts: pd.Series, window: int = 10, ratio: float = 0.6) -> List[date]:
+    """Sessions whose labelled-name count is below `ratio` of the median of the `window` sessions before them, which
+    points to a partial download rather than a real change. They are kept but rebuilt at the next retrain."""
+    c = counts.sort_index()
+    med = c.shift(1).rolling(window, min_periods=3).median()
+    return [d for d, n, m in zip(c.index, c.to_numpy(), med.to_numpy()) if np.isfinite(m) and n < ratio * m]
 
 
 def build_training_data(md, fxsrc, cfg: Settings, before: date) -> Tuple[pd.DataFrame, Dict[str, List[date]]]:

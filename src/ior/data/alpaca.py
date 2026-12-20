@@ -233,8 +233,10 @@ class AlpacaData:
 
     def option_liquidity(self, symbols: List[str], day: date) -> Fetched:
         rows = []
-        if day < utcnow().astimezone(ET).date():
-            # Alpaca has no historical chains: past sessions cannot be verified (never use today's chain)
+        if day < utcnow().astimezone(ET).date() or utcnow() >= session(day).close_utc:
+            # Alpaca has no historical chains: a session that has closed cannot be verified. Today's chain after the close
+            # is not used either: after-hours spreads are wide, and a session built the same evening would then keep
+            # different names than the same session rebuilt on a later day.
             return Fetched(pd.DataFrame({"symbol": symbols, "atm_oi": np.nan, "atm_spread_pct": np.nan, "status": "no_history"}),
                            self._prov("option_liquidity", self.options_feed, status=SourceStatus.EMPTY, detail="no historical chains"))
         for sym in symbols:
