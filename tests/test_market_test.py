@@ -79,3 +79,12 @@ def test_real_signal_passes_and_the_locked_year_is_scored_once(tmp_path):
     assert r["passed_development"] and r["holdout"]["confirmed"] and r["holdout"]["days_scored"] <= 252
     r2 = mt.run(db, _world(1.5, 3), holdout_from=date(2023, 1, 3))
     assert r2["holdout_reused"] and r2["holdout"] == r["holdout"]
+
+
+def test_lab_shows_the_stored_verdict(noise, tmp_path):
+    from ior.lab import market_section
+    db = Database(str(tmp_path / "d.sqlite3"))
+    assert "Not run yet" in market_section(db)
+    mt.run(db, noise, holdout_from=date(2023, 1, 3))
+    h = market_section(db)
+    assert "No reliable market-direction skill" in h and "Only the first row decides" in h

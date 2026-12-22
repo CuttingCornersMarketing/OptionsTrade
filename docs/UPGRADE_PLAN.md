@@ -159,6 +159,21 @@ measurement, "all new inputs together" was reported as helping, not helping, the
 seed in five would have admitted a group the others rejected. An earlier version of this note blamed the first flip on a missing
 EUR/USD history. That gap was real and is fixed, but training luck is the better explanation.
 
+## Market direction on strong days (2026-12-21)
+
+`ior study market` (`market_test.py`; rules committed in 06379ae before the first run). SPY open to close, 41 inputs known
+by 8:00 a.m. ET, consolidated (SIP) history from 2016, which the free Alpaca plan serves once 15 minutes old. Walk-forward
+forecasts for 1,545 sessions (2019-10-23 to 2025-12-17).
+
+* **Verdict: fails.** Right on 54.7% of 201 strong days (interval 48.3% to 61.7%); always calling up is right on 54.9% of all
+  days. 99.5% of the strong calls were "up", so the model mostly repeated the market's own drift.
+* **Not evidence, but a lead:** the logistic model alone was right on 62.0% of 187 strong days (54.6% to 70.6%). It is one of six
+  versions looked at, was not the declared test, and its interval still includes the 54.9% base rate.
+* Sessions from 2025-12-18 on stay locked. Do not open them for the logistic model: a year holds about 35 strong days, too few
+  to settle it, and it would use up the only untouched sample.
+* The stock model's 61% on its most confident 2% (tree, all inputs) was a market effect too: 91% calls on 90 days, 52% per day on
+  average, 0.02% better than the average stock.
+
 ## Status by phase
 
 | Phase | Status |

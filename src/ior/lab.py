@@ -207,6 +207,26 @@ def implied_section(db: Database) -> str:
     return "".join(out)
 
 
+def market_section(db: Database) -> str:
+    from . import market_test
+    r = market_test.latest(db)
+    out = ["<h2 id='market'>Market direction on strong days</h2>",
+           "<p class='muted'>Can the whole market's direction (SPY, open to close) be called before the open, only on the days the model "
+           "feels strongest about? Tested on years it had not trained on, with rules fixed in advance. It does not feed the report.</p>"]
+    if r is None:
+        return "".join(out) + "<p class='muted'>Not run yet: <code>ior study market</code>.</p>"
+    pct = lambda v: "" if v is None else f"{v:.1%}"
+    out.append(f"<p><b>{E(market_test.plain(r))}</b> Scored {E(' to '.join(r['scored']))}.</p>")
+    out.append(_table([{"rule": k, "result": "pass" if v else "fail"} for k, v in r["checks"].items()], ["rule", "result"]))
+    rows = [{"model": k, "strong days": x["strong_days"], "right": pct(x.get("hit")),
+             "95% interval": " to ".join(pct(v) for v in x.get("hit_ci95", [])), "called up": pct(x.get("up_calls")),
+             "avg move %": x.get("avg_move_pct")} for k, x in {"the test (both models averaged)": r["primary"], **r["context"]}.items()]
+    out.append(_table(rows, list(rows[0])))
+    out.append("<p class='muted'>Only the first row decides. The others were looked at too, and with several looks one can seem good by luck. "
+               f"Sessions from {E(r['holdout_from'])} are locked and are scored only if every rule passes.</p>")
+    return "".join(out)
+
+
 def horizons_section(db: Database) -> str:
     out = ["<h2 id='horizons'>Forecast horizons</h2>",
            "<p class='muted'>Is any horizon more predictable than another? Each has its own model and is compared with always forecasting "
@@ -394,7 +414,7 @@ def page(db: Database) -> str:
              ("Outcomes evaluated", ov["outcomes_matured"]), ("Outcomes missing data", ov["outcomes_missing"]),
              ("Candidates recorded", ov["candidates_recorded"]), ("Attribution runs", ov["attribution_runs"])]
     lc = ov["last_research_cycle"]
-    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("indicators", "Indicators"), ("horizons", "Horizons"), ("implied", "Move vs options"), ("performance", "Performance"),
+    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("indicators", "Indicators"), ("horizons", "Horizons"), ("implied", "Move vs options"), ("market", "Market direction"), ("performance", "Performance"),
                      ("regimes", "Regimes"), ("options", "Options"), ("audit", "Auditor"),
                      ("models", "Models"), ("history", "History"), ("missed", "Missed"), ("funnel", "Funnel"), ("health", "Data health")])
     body = (
@@ -404,7 +424,7 @@ def page(db: Database) -> str:
         f"<p>Champion: <b>{E(ov['champion'] or 'none registered yet (legacy model in use)')}</b>. "
         f"Challengers in shadow: {E(', '.join(ov['challengers']) or 'none')}. "
         f"Last research cycle: {E(str(lc['session_date']) + ' ' + lc['status'] if lc else 'never')}.</p>"
-        + sources_section(db) + candidates_section(db) + horizons_section(db) + implied_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
+        + sources_section(db) + candidates_section(db) + horizons_section(db) + implied_section(db) + market_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
         + funnel_section(db) + health_section(db)
         + "<h2>Not built yet</h2><ul>" + "".join(f"<li>{E(x)}</li>" for x in NOT_BUILT) + "</ul>"
         "<p class='muted'>See docs/UPGRADE_PLAN.md for the plan and what each needs.</p>"

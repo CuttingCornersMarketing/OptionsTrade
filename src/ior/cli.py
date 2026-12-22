@@ -105,6 +105,18 @@ def _research_cmd(cfg, args) -> int:
     if args.cmd == "evaluate-outcomes":
         print(pipe.evaluate_outcomes())
         return 0
+    if args.cmd == "study" and args.what == "market":
+        from . import market_test
+        from .calendar import prev_trading_day
+        from .data.alpaca import AlpacaData
+        if cfg.data_mode != "live":
+            print("this test needs live data mode (consolidated history from Alpaca)")
+            return 1
+        r = market_test.run(db, market_test.load(AlpacaData(stock_feed="sip"), cfg, prev_trading_day(utcnow().date())))
+        print(market_test.plain(r))
+        for k, v in r["checks"].items():
+            print(f"  {'pass' if v else 'FAIL'}  {k}")
+        return 0
     if args.cmd == "study" and args.what == "implied":
         from . import implied_test
         r = implied_test.run(db, cfg.research, store=True)
@@ -203,7 +215,7 @@ def main(argv=None) -> int:
     sa.add_argument("--model", default=None, help="logistic | tree (default: same type as the published model)")
     sa.add_argument("--prospective", action="store_true", help="forward check on journaled predictions instead")
     st_ = sub.add_parser("study", help="test candidate indicators and forecast horizons on the saved history")
-    st_.add_argument("what", nargs="?", choices=["indicators", "horizons", "implied", "all"], default="all")
+    st_.add_argument("what", nargs="?", choices=["indicators", "horizons", "implied", "market", "all"], default="all")
     md_ = sub.add_parser("models", help="champion/challenger registry")
     md_.add_argument("action", choices=["list", "rollback"])
     md_.add_argument("--reason", default="manual rollback")
