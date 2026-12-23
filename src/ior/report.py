@@ -153,7 +153,7 @@ input[type=search]{{font-size:16px;padding:9px 12px;width:100%;box-sizing:border
 <div style="max-width:720px;margin:6px 0 10px">{_search_box()}</div>
 <p><a href="/lab">AI Research Lab: journal, outcomes, which sources help, models</a> · <a href="/research/history">Search history &amp; AI learning</a></p>
 <p><b>Session</b> {report['session_date']} · <b>Published</b> {esc(report['published_et'])} / {esc(report['published_ct'])} ·
-<b>Data cutoff</b> {esc(report['data_cutoff_et'])} · <b>Model</b> {esc(report['model_version'])} · <b>Kind</b> {report['kind']}</p>
+<b>Data cutoff</b> {esc(report['data_cutoff_et'])}{' (premarket prices through ' + esc(report['premarket_prices_through_et']) + ')' if report.get('premarket_prices_through_et') else ''} · <b>Model</b> {esc(report['model_version'])} · <b>Kind</b> {report['kind']}</p>
 <p><b>{h['counts']['CALL']} CALL · {h['counts']['PUT']} PUT · {h['counts']['NO TRADE']} NO TRADE</b> ·
 Market: {esc(h.get('market_summary', ''))} · FX overnight: {esc(fx)}</p>
 <p><small>Research only. This system cannot place, modify or cancel orders. Volatility rank and directional confidence are separate fields.</small></p>

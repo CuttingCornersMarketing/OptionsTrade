@@ -13,6 +13,9 @@ class UniverseConfig:
     min_history_sessions: int = 60
     min_price: float = 5.0
     min_avg_dollar_volume: float = 20_000_000.0
+    # The same floor when volume comes from every exchange instead of one (feeds sip and delayed_sip). Set so that about
+    # as many names are eligible as with $20M of IEX volume (311 vs 327 a day over the year to 2026-12-21).
+    min_avg_dollar_volume_full_market: float = 400_000_000.0
     min_option_open_interest: int = 1_000          # summed over near-the-money contracts
     max_option_spread_pct: float = 0.15            # median near-the-money spread / mid
     top_n: int = 50
@@ -282,6 +285,8 @@ def load_settings(config_file: Optional[str] = None, overrides: Optional[Dict[st
     for env, attr in env_map.items():
         if os.environ.get(env):
             setattr(s, attr, os.environ[env])
+    if s.data_mode == "live" and os.environ.get("ALPACA_STOCK_FEED", "").strip().lower() in ("sip", "delayed_sip"):
+        s.universe.min_avg_dollar_volume = s.universe.min_avg_dollar_volume_full_market
     if overrides:
         _merge(s, overrides)
     return s

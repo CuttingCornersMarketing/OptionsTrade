@@ -32,20 +32,26 @@ class PanelResult:
     news_status: Dict[date, SourceStatus] = field(default_factory=dict)
     sec_missing: List[str] = field(default_factory=list)               # names whose SEC filings could not be refreshed
     fx_status: Dict[date, SourceStatus] = field(default_factory=dict)
+    premarket_down: List[date] = field(default_factory=list)           # sessions whose premarket request failed
     macro: pd.DataFrame = field(default_factory=pd.DataFrame)
     strategy_states: Dict[tuple, dict] = field(default_factory=dict)
     universe_counts: Dict[date, dict] = field(default_factory=dict)
 
 
-def _premarket_generic(md, symbols: List[str], days: List[date], cutoffs: Dict[date, datetime]):
-    """Fallback for adapters without a bulk premarket method: use extended-hours 5m bars."""
+def _premarket_generic(md, symbols: Dict[date, List[str]], days: List[date], cutoffs: Dict[date, datetime]):
+    """Fallback for adapters without a bulk premarket method: use extended-hours 5m bars. symbols: names wanted per day.
+    A feed that arrives late (premarket_lag) stops that much before the cutoff, in training as well as live."""
+    lag = getattr(md, "premarket_lag", timedelta(0))
     rows, provs = [], []
     for d in days:
         start = datetime.combine(d, time(4, 0), ET).astimezone(UTC)
-        f = md.intraday_bars(symbols, d, start, cutoffs[d])
+        end = cutoffs[d] - lag
+        if end <= start:
+            continue
+        f = md.intraday_bars(symbols.get(d, []), d, start, end)
         provs.append(f.prov)
         for sym, g in f.data.groupby("symbol"):
-            g = g[g["ts"] <= cutoffs[d]].sort_values("ts")
+            g = g[g["ts"] <= end].sort_values("ts")
             if len(g):
                 rows.append({"symbol": sym, "date": d, "pm_last": g["close"].iloc[-1], "pm_volume": g["volume"].sum(),
                              "pm_ts": g["ts"].iloc[-1]})
@@ -202,7 +208,10 @@ def build_panel(md, fxsrc, days: List[date], cfg: Settings, strategy_names: Opti
         pm_f = md.premarket_snapshot(syms, days, cutoffs)
         pm, provs = pm_f.data, [pm_f.prov]
     else:
-        pm, provs = _premarket_generic(md, syms, days, cutoffs)
+        pm, provs = _premarket_generic(md, {d: sorted(g) for d, g in panel.groupby("date")["symbol"]}, days, cutoffs)
+        res.premarket_down = [d for d, p in zip(days, provs) if p.status == SourceStatus.UNAVAILABLE] if len(provs) == len(days) else []
+        if res.premarket_down:
+            res.warnings.append(f"Premarket prices could not be loaded for {len(res.premarket_down)} session(s)")
     res.provenance.extend(provs)
     panel = panel.merge(pm, on=["symbol", "date"], how="left")
     panel["_ts_pm"] = panel["pm_ts"]

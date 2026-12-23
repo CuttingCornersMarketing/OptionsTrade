@@ -31,6 +31,9 @@ from .base import CHAIN_COLS, Fetched, NewsItem, empty
 log = logging.getLogger(__name__)
 DATA = "https://data.alpaca.markets"
 REF = "https://api.alpaca.markets"
+DELAYED_SIP = "delayed_sip"
+SIP_DELAY = timedelta(minutes=16)             # the free plan refuses full-market bars newer than 15 minutes
+PREMARKET_LAG = timedelta(minutes=20)         # premarket prices stop this long before the cutoff, live and in training
 REF_PAPER = "https://paper-api.alpaca.markets"   # paper-account keys authenticate only here (reference reads, GET only)
 
 
@@ -62,6 +65,8 @@ def classify_asset(name: str, exchange: str) -> str:
 
 
 class AlpacaData:
+    """stock_feed: 'iex' (one exchange, live), 'sip' (all exchanges, live; paid plan) or 'delayed_sip' (all exchanges
+    once 16 minutes old, which the free plan includes; requests that reach closer to now use IEX instead)."""
     name = "alpaca"
 
     def __init__(self, stock_feed: str = "iex", options_feed: str = "indicative", http: Optional[ReadOnlyHttp] = None,
@@ -83,6 +88,16 @@ class AlpacaData:
                 self.ref = REF_PAPER
                 return self.http.get(f"{self.ref}{path}", params)
             raise
+
+    @property
+    def premarket_lag(self) -> timedelta:
+        """How long before the data cutoff premarket prices stop, so training sees only what a live run can see."""
+        return PREMARKET_LAG if self.stock_feed == DELAYED_SIP else timedelta(0)
+
+    def _feed_for(self, end: datetime) -> str:
+        if self.stock_feed != DELAYED_SIP:
+            return self.stock_feed
+        return "sip" if end <= utcnow() - SIP_DELAY else "iex"
 
     def _prov(self, dataset, feed, as_of=None, status=SourceStatus.OK, detail=""):
         return Provenance("alpaca", dataset, feed, as_of, utcnow(), status, detail)
@@ -144,12 +159,12 @@ class AlpacaData:
         return Fetched(live[["symbol", "index_name"]], self._prov("index_membership", "csv"))
 
     # ---------------------------------------------------------------- bars
-    def _bars(self, symbols: List[str], tf: str, start: datetime, end: datetime, extra: Dict) -> pd.DataFrame:
+    def _bars(self, symbols: List[str], tf: str, start: datetime, end: datetime, feed: str) -> pd.DataFrame:
         frames = []
         for i in range(0, len(symbols), 100):
             pages = self._paged(f"{DATA}/v2/stocks/bars", {
                 "symbols": ",".join(symbols[i:i + 100]), "timeframe": tf, "start": _iso(start), "end": _iso(end),
-                "limit": 10000, "adjustment": "all", "feed": self.stock_feed, **extra}, "bars")
+                "limit": 10000, "adjustment": "all", "feed": feed}, "bars")
             for page in pages:
                 for sym, bars in page.items():
                     if bars:
@@ -161,35 +176,39 @@ class AlpacaData:
         return pd.concat(frames, ignore_index=True)
 
     def daily_bars(self, symbols: List[str], start: date, end: date) -> Fetched:
+        feed, until = self.stock_feed, datetime.combine(end + timedelta(days=1), time(0), UTC)
+        if feed == DELAYED_SIP:                 # never mix feeds within a daily series: volumes differ about 30-fold
+            feed, until = "sip", min(until, utcnow() - SIP_DELAY)
         try:
-            b = self._bars(symbols, "1Day", datetime.combine(start, time(0), UTC), datetime.combine(end + timedelta(days=1), time(0), UTC), {})
+            b = self._bars(symbols, "1Day", datetime.combine(start, time(0), UTC), until, feed)
         except ProviderUnavailable as e:
-            return Fetched(empty(["symbol", "date"]), self._prov("stock_bars_1d", self.stock_feed, status=SourceStatus.UNAVAILABLE, detail=str(e)))
+            return Fetched(empty(["symbol", "date"]), self._prov("stock_bars_1d", feed, status=SourceStatus.UNAVAILABLE, detail=str(e)))
         if b.empty:
-            return Fetched(empty(["symbol", "date", "open", "high", "low", "close", "volume"]), self._prov("stock_bars_1d", self.stock_feed, status=SourceStatus.EMPTY))
+            return Fetched(empty(["symbol", "date", "open", "high", "low", "close", "volume"]), self._prov("stock_bars_1d", feed, status=SourceStatus.EMPTY))
         b["date"] = pd.to_datetime(b["t"], utc=True).dt.tz_convert(ET).dt.date
         df = b.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})[
             ["symbol", "date", "open", "high", "low", "close", "volume"]]
         df = df[df["date"] <= end]
         last = df["date"].max()
-        return Fetched(df, self._prov("stock_bars_1d", self.stock_feed, session(last).close_utc))
+        return Fetched(df, self._prov("stock_bars_1d", feed, session(last).close_utc))
 
     def intraday_bars(self, symbols: List[str], day: date, start_utc: datetime, end_utc: datetime) -> Fetched:
+        feed = self._feed_for(end_utc)
         try:
-            b = self._bars(symbols, "5Min", start_utc - timedelta(minutes=5), end_utc, {})
+            b = self._bars(symbols, "5Min", start_utc - timedelta(minutes=5), end_utc, feed)
         except ProviderUnavailable as e:
-            return Fetched(empty(["symbol", "ts"]), self._prov("stock_bars_5m", self.stock_feed, status=SourceStatus.UNAVAILABLE, detail=str(e)))
+            return Fetched(empty(["symbol", "ts"]), self._prov("stock_bars_5m", feed, status=SourceStatus.UNAVAILABLE, detail=str(e)))
         if b.empty:
-            return Fetched(empty(["symbol", "ts", "open", "high", "low", "close", "volume"]), self._prov("stock_bars_5m", self.stock_feed, status=SourceStatus.EMPTY))
+            return Fetched(empty(["symbol", "ts", "open", "high", "low", "close", "volume"]), self._prov("stock_bars_5m", feed, status=SourceStatus.EMPTY))
         b["ts"] = pd.to_datetime(b["t"], utc=True) + pd.Timedelta(minutes=5)   # Alpaca stamps bar START; we use END
         df = b.rename(columns={"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"})
         df = df[(df["ts"] > pd.Timestamp(start_utc)) & (df["ts"] <= pd.Timestamp(end_utc))]
         return Fetched(df[["symbol", "ts", "open", "high", "low", "close", "volume"]].reset_index(drop=True),
-                       self._prov("stock_bars_5m", self.stock_feed, df["ts"].max().to_pydatetime() if len(df) else None))
+                       self._prov("stock_bars_5m", feed, df["ts"].max().to_pydatetime() if len(df) else None))
 
     def intraday_bars_range(self, symbols: List[str], start_utc: datetime, end_utc: datetime) -> pd.DataFrame:
         """5-minute bars over a date range (for studies). ts = bar END, UTC. Raises ProviderUnavailable."""
-        b = self._bars(symbols, "5Min", start_utc, end_utc, {})
+        b = self._bars(symbols, "5Min", start_utc, end_utc, self._feed_for(end_utc))
         if b.empty:
             return pd.DataFrame(columns=["symbol", "ts", "open", "high", "low", "close", "volume"])
         b["ts"] = pd.to_datetime(b["t"], utc=True) + pd.Timedelta(minutes=5)

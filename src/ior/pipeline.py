@@ -47,7 +47,7 @@ def attach_labels(md, panel: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
         rows = []
         for d in days:
             s = session(d)
-            bars = md.intraday_bars(syms, d, s.open_utc, s.close_utc).data
+            bars = md.intraday_bars(sorted(panel.loc[panel["date"] == d, "symbol"].unique()), d, s.open_utc, s.close_utc).data
             for sym, g in bars.groupby("symbol"):
                 lab = label_session(g, cfg.labels.min_abs_return, cfg.labels.min_vwap_side_fraction)
                 rows.append({"symbol": sym, "date": d, "oc_ret": lab["oc_ret"], "vwap_frac_above": lab["frac_above"],
@@ -205,7 +205,7 @@ DATA_SETTLE = timedelta(minutes=45)      # wait this long after a close before i
 
 
 def _build_days(md, fxsrc, cfg: Settings, days: List[date]) -> Tuple[pd.DataFrame, List[date]]:
-    """Labelled rows for `days`, plus the days on which the news or FX feed was down (not safe to reuse)."""
+    """Labelled rows for `days`, plus the days on which news, FX or premarket prices were down (not safe to reuse)."""
     open_days = [d for d in days if session(d).close_utc > utcnow()]
     if open_days:
         raise ValueError(f"session {open_days[0]} has not closed yet; its outcome labels would be wrong")
@@ -215,7 +215,8 @@ def _build_days(md, fxsrc, cfg: Settings, days: List[date]) -> Tuple[pd.DataFram
         raise RuntimeError("training data unavailable: " + ("; ".join(crit) or "empty feature panel"))
     ranked = screen_and_rank(pr.panel, md, cfg)
     data = attach_labels(md, ranked[ranked["ineligible_reason"] == ""], cfg).dropna(subset=["label"])
-    degraded = [d for d in days if SourceStatus.UNAVAILABLE in (pr.news_status.get(d), pr.fx_status.get(d))]
+    degraded = [d for d in days if SourceStatus.UNAVAILABLE in (pr.news_status.get(d), pr.fx_status.get(d))
+                or d in pr.premarket_down]
     short = short_days(data.groupby("date")["symbol"].count().reindex(days, fill_value=0))
     if short:
         log.warning("sessions with far fewer labelled names than the days before them, marked for rebuilding: %s",
@@ -397,6 +398,7 @@ def train_model(md, fxsrc, cfg: Settings, before: date, store: Optional[ModelSto
     m.metrics["holdout_window"] = json.dumps([str(win["holdout"][0]), str(win["holdout"][-1])]) if win["holdout"] else ""
     m.metrics["candidates"] = json.dumps(rep)
     m.metrics["n_features"] = len(feats)
+    m.metrics["stock_feed"] = getattr(md, "stock_feed", getattr(md, "name", ""))
     if note:
         m.metrics["note"] = note
     if store:
@@ -809,6 +811,7 @@ class Pipeline:
             "published_at": max(publish_at, now).astimezone(UTC).isoformat(), **times_block(max(publish_at, now)),
             "late_publication": now > publish_at,
             "data_cutoff": cutoff.isoformat(), "data_cutoff_et": cutoff.astimezone(ET).strftime("%Y-%m-%d %I:%M %p ET"),
+            "premarket_prices_through_et": (cutoff - getattr(self.md, "premarket_lag", timedelta(0))).astimezone(ET).strftime("%I:%M %p ET"),
             "session_open_et": sess.open_et.strftime("%I:%M %p ET"), "session_close_et": sess.close_et.strftime("%I:%M %p ET"),
             "early_close": sess.early_close, "research_only": True,
         }
