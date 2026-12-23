@@ -37,7 +37,10 @@ Sample output: [`sample/sample_report_premarket.csv`](sample/sample_report_prema
    `IOR_DATA_MODE=live .venv/bin/ior scheduler` and `.venv/bin/ior serve --host 0.0.0.0`.
 
 Feeds: `ALPACA_STOCK_FEED=sip` and `ALPACA_OPTIONS_FEED=opra` need a paid Alpaca plan. With the free `iex` /
-`indicative` feeds, quotes are labelled `indicative` and are never treated as actionable.
+`indicative` feeds, quotes are labelled `indicative` and are never treated as actionable. `delayed_sip` reads prices from
+every exchange on the free plan, at least 16 minutes late (premarket prices stop 20 minutes before the data cutoff). It was
+tested against `iex` on 2026-12-22 and did not pass, so `iex` stays in use: see `docs/UPGRADE_PLAN.md`. Never change the
+feed without retraining; the old model reading the new feed was measurably worse.
 
 ## Commands
 

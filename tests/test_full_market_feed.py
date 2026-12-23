@@ -109,3 +109,5 @@ def test_comparison_sees_a_better_feed_and_never_opens_the_holdout(tmp_path):
     db.migrate() if hasattr(db, "migrate") else None
     rid = feed_test.store(db, r, good)
     assert feed_test.latest(db)["run_id"] == rid and "better" in feed_test.plain(r)[0]
+    from ior.lab import feed_section
+    assert "full market" in feed_section(db)

@@ -227,6 +227,25 @@ def market_section(db: Database) -> str:
     return "".join(out)
 
 
+def feed_section(db: Database) -> str:
+    from . import feed_test
+    r = feed_test.latest(db)
+    out = ["<h2 id='feed'>Full-market price feed vs IEX</h2>",
+           "<p class='muted'>The same model recipe trained on prices from every exchange (15 minutes delayed, free) and on the single "
+           "exchange used before, scored on the same stocks and days, with rules fixed in advance.</p>"]
+    if r is None:
+        return "".join(out) + "<p class='muted'>Not run yet.</p>"
+    head, lines = feed_test.plain(r)
+    names = {"old": "old: IEX", "new": "new: full market", "carry": "old model reading the new feed"}
+    out.append(f"<p><b>{E(head)}</b> Scored {E(' to '.join(r['window']))}, {r['rows']:,} stock-days.</p>")
+    out.append("<ul>" + "".join(f"<li>{E(x)}</li>" for x in lines) + "</ul>")
+    rows = [{"model": names[a], "log loss": f"{x['log_loss']:.4f}", "calibration error": f"{x['ece']:.3f}",
+             "direction right, strongest 10%": f"{x['strong']['hit_rate']:.1%}",
+             "95% interval": f"{x['strong']['lo']:.1%} to {x['strong']['hi']:.1%}", "calls": f"{x['strong']['calls_share']:.0%}"}
+            for a, x in r["arms"].items()]
+    return "".join(out) + _table(rows, list(rows[0]))
+
+
 def horizons_section(db: Database) -> str:
     out = ["<h2 id='horizons'>Forecast horizons</h2>",
            "<p class='muted'>Is any horizon more predictable than another? Each has its own model and is compared with always forecasting "
@@ -414,7 +433,7 @@ def page(db: Database) -> str:
              ("Outcomes evaluated", ov["outcomes_matured"]), ("Outcomes missing data", ov["outcomes_missing"]),
              ("Candidates recorded", ov["candidates_recorded"]), ("Attribution runs", ov["attribution_runs"])]
     lc = ov["last_research_cycle"]
-    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("indicators", "Indicators"), ("horizons", "Horizons"), ("implied", "Move vs options"), ("market", "Market direction"), ("performance", "Performance"),
+    nav = " · ".join(f"<a href='#{a}'>{t}</a>" for a, t in [("sources", "Sources"), ("indicators", "Indicators"), ("horizons", "Horizons"), ("implied", "Move vs options"), ("market", "Market direction"), ("feed", "Price feed"), ("performance", "Performance"),
                      ("regimes", "Regimes"), ("options", "Options"), ("audit", "Auditor"),
                      ("models", "Models"), ("history", "History"), ("missed", "Missed"), ("funnel", "Funnel"), ("health", "Data health")])
     body = (
@@ -424,7 +443,7 @@ def page(db: Database) -> str:
         f"<p>Champion: <b>{E(ov['champion'] or 'none registered yet (legacy model in use)')}</b>. "
         f"Challengers in shadow: {E(', '.join(ov['challengers']) or 'none')}. "
         f"Last research cycle: {E(str(lc['session_date']) + ' ' + lc['status'] if lc else 'never')}.</p>"
-        + sources_section(db) + candidates_section(db) + horizons_section(db) + implied_section(db) + market_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
+        + sources_section(db) + candidates_section(db) + horizons_section(db) + implied_section(db) + market_section(db) + feed_section(db) + metrics_section(db) + regime_section(db) + options_section(db) + audit_section(db) + models_section(db) + history_section(db)
         + funnel_section(db) + health_section(db)
         + "<h2>Not built yet</h2><ul>" + "".join(f"<li>{E(x)}</li>" for x in NOT_BUILT) + "</ul>"
         "<p class='muted'>See docs/UPGRADE_PLAN.md for the plan and what each needs.</p>"

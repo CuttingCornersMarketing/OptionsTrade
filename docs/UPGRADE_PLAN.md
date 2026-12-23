@@ -32,7 +32,8 @@ except a POST to the notification server you configure).
 * **Newest model always wins.** The weekly retrain replaced the model automatically with no comparison against the
   current one.
 * **Thin premarket data.** The free IEX feed leaves many names with no premarket prints, so only 18 to 27 names pass
-  eligibility instead of 50.
+  eligibility instead of 50. The free full-market feed fills most of the gap but did not forecast better (see "Full-market
+  price feed vs IEX").
 * **Options outcomes not measurable.** Free Alpaca data has no historical bid/ask quotes, so hypothetical long-option
   returns (entry at ask, exit at bid) cannot be scored yet.
 
@@ -173,6 +174,33 @@ forecasts for 1,545 sessions (2019-10-23 to 2025-12-17).
   to settle it, and it would use up the only untouched sample.
 * The stock model's 61% on its most confident 2% (tree, all inputs) was a market effect too: 91% calls on 90 days, 52% per day on
   average, 0.02% better than the average stock.
+
+## Full-market price feed vs IEX (2026-12-22)
+
+`ior study feed` (`feed_test.py`; rules committed in 471749a before the first run). The same model recipe trained on the
+free, 15-minute-delayed consolidated feed (`delayed_sip`) and on IEX, scored on the same 73,178 stock-days, 630 sessions,
+2024-05-16 to 2026-11-19. The locked holdout stayed closed.
+
+* **Verdict: do not switch.** Two of three rules failed. The server stays on IEX.
+
+| | IEX (in use) | Full market | IEX model reading the full market |
+|---|---|---|---|
+| Rows with a premarket price | 4.4% | 85.8% (rule: at least 90%) | |
+| Log loss | 1.0786 | 1.0798 | 1.0809 |
+| Difference from IEX, 95% interval | | +0.0011 (-0.0042 to +0.0065; rule: below +0.0020) | +0.0023 (+0.0009 to +0.0038) |
+| Calibration error | 0.008 | 0.019 (passes) | 0.006 |
+| Direction right, strongest 10% | 54.2% (48.1% to 59.7%) | 54.0% (47.4% to 60.4%) | 53.3% (46.8% to 58.4%) |
+| Always the commoner direction on those picks | 57.9% | 56.6% | 58.1% |
+
+* The interval includes zero, so this does not show the full market is worse. It shows no gain, and cannot rule out a loss
+  larger than the margin.
+* Nearly twenty times more premarket prices did not improve the forecasts. Missing premarket data was not what held the model back.
+* Changing the feed without retraining is reliably worse.
+* The missing 14% is a property of the data, not a failed download. Of 60 missing rows checked against raw trades, 58 had
+  only trades under 100 shares, which price bars leave out; one had no trades. It is mostly high-priced names, and older years
+  (about 77% present in 2023, 96% in the second half of 2026).
+* Reading those small trades directly would be a new data definition and needs its own rebuild and its own rules. The rules
+  above were not changed after the result.
 
 ## Status by phase
 

@@ -117,6 +117,21 @@ def _research_cmd(cfg, args) -> int:
         for k, v in r["checks"].items():
             print(f"  {'pass' if v else 'FAIL'}  {k}")
         return 0
+    if args.cmd == "study" and args.what == "feed":
+        from . import feed_test
+        if not (args.old and args.new):
+            print("usage: ior study feed --old <saved history> --new <saved history>")
+            return 1
+        old, new = load_cached_dataset(cfg, args.old), load_cached_dataset(cfg, args.new)
+        if old is None or new is None:
+            print("saved history not found")
+            return 1
+        champ = pipe.store.champion_for(research_asof(utcnow()))
+        r = feed_test.compare(old, new, champ.features, champ.kind, cfg.research, cfg.backtest.embargo_sessions)
+        r["run_id"] = feed_test.store(db, r, new)
+        head, lines = feed_test.plain(r)
+        print("\n".join([head] + ["  " + x for x in lines]))
+        return 0
     if args.cmd == "study" and args.what == "implied":
         from . import implied_test
         r = implied_test.run(db, cfg.research, store=True)
@@ -215,7 +230,9 @@ def main(argv=None) -> int:
     sa.add_argument("--model", default=None, help="logistic | tree (default: same type as the published model)")
     sa.add_argument("--prospective", action="store_true", help="forward check on journaled predictions instead")
     st_ = sub.add_parser("study", help="test candidate indicators and forecast horizons on the saved history")
-    st_.add_argument("what", nargs="?", choices=["indicators", "horizons", "implied", "market", "all"], default="all")
+    st_.add_argument("what", nargs="?", choices=["indicators", "horizons", "implied", "market", "feed", "all"], default="all")
+    st_.add_argument("--old", help="study feed: saved history built on the old feed")
+    st_.add_argument("--new", help="study feed: saved history built on the new feed")
     md_ = sub.add_parser("models", help="champion/challenger registry")
     md_.add_argument("action", choices=["list", "rollback"])
     md_.add_argument("--reason", default="manual rollback")
