@@ -128,11 +128,11 @@ class Database:
             ),
         )
 
-    def publish(self, session_date: str, kind: str, report_id: str, status: str) -> None:
+    def publish(self, session_date: str, kind: str, report_id: str, status: str, at: Optional[datetime] = None) -> None:
         try:
             self.conn.execute(
                 "INSERT INTO publications(session_date, kind, report_id, published_at, status) VALUES (?,?,?,?,?)",
-                (session_date, kind, report_id, utcnow().isoformat(), status),
+                (session_date, kind, report_id, (at or utcnow()).isoformat(), status),
             )
         except sqlite3.IntegrityError as e:
             raise DuplicatePublication(f"{kind} report for {session_date} already published") from e
@@ -153,7 +153,11 @@ class Database:
             pub = self.conn.execute(
                 "SELECT * FROM publications WHERE kind=? ORDER BY session_date DESC LIMIT 1", (kind,)
             ).fetchone()
-        return self.get_report(pub["report_id"]) if pub else None
+        rep = self.get_report(pub["report_id"]) if pub else None
+        if rep is not None:                # the stored body predates publication; the publication record has the real time
+            from .report import publication_times
+            rep.update(publication_times(rep, datetime.fromisoformat(pub["published_at"])))
+        return rep
 
     def list_publications(self, limit: int = 30) -> List[Dict[str, Any]]:
         return [dict(r) for r in self.conn.execute(

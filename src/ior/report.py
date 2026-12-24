@@ -5,10 +5,10 @@ import csv
 import html
 import io
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List
 
-from .calendar import CT, ET
+from .calendar import CT, ET, UTC
 
 FEATURE_LABELS = {
     "gap_pct": "premarket gap", "gap_z": "gap vs. normal volatility", "gap_x_gapbeta": "gap x this name's gap-follow-through history",
@@ -89,6 +89,31 @@ def times_block(published_at: datetime) -> Dict[str, str]:
     }
 
 
+LATE_AFTER = timedelta(minutes=1)
+
+
+def publication_times(report: Dict[str, Any], at: datetime) -> Dict[str, Any]:
+    """What a report says about its own publication, from the moment it was really published. A report is built before
+    it is published, so the times it was built with are only an estimate: a slow build or a sleeping computer delays it."""
+    late = at - datetime.fromisoformat(report["scheduled_publish_at"]) if report.get("scheduled_publish_at") else timedelta(0)
+    is_late = report["kind"] == "premarket" and late >= LATE_AFTER
+    return {"published_at": at.astimezone(UTC).isoformat(), **times_block(at), "late_publication": is_late,
+            "minutes_late": int(late.total_seconds() // 60) if is_late else 0}
+
+
+def late_text(report: Dict[str, Any]) -> str:
+    """'' when on time."""
+    if not report.get("late_publication"):
+        return ""
+    n = report.get("minutes_late")
+    if not n:
+        return "LATE: published after the scheduled time"
+    gap = f"{n} minute{'s' if n != 1 else ''}" if n < 120 else f"{n / 60:.1f} hours"
+    due = datetime.fromisoformat(report["scheduled_publish_at"])
+    return (f"LATE: published {gap} after the scheduled {due.astimezone(ET).strftime('%I:%M %p ET').lstrip('0')} / "
+            f"{due.astimezone(CT).strftime('%I:%M %p CT').lstrip('0')}")
+
+
 def _premium_text(cand: Dict[str, Any]) -> str:
     if not cand:
         return ""
@@ -141,6 +166,8 @@ def to_html(report: Dict[str, Any], sort: str = "volatility") -> str:
         "<div style='background:#b3261e;color:#fff;padding:10px;font-weight:700'>INCOMPLETE REPORT — critical data "
         "unavailable. Do not treat as a full forecast.</div>" if report["status"] != "complete" else ""
     )
+    if late_text(report):
+        status_banner += f"<div style='background:#ffe8a3;color:#4a3500;padding:10px;font-weight:600'>{esc(late_text(report))}</div>"
     fx = ", ".join(f"{k} {v:+.2f}%" for k, v in (h.get("forex") or {}).items() if v is not None)
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{esc(report['title'])}</title>
 <style>body{{font:13px system-ui,sans-serif;margin:16px}}table{{border-collapse:collapse;width:100%}}

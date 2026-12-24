@@ -202,7 +202,7 @@ class Runner:
         report = self.p.premarket(d, self.clock(), publish=False)
         while (delta := (pub_at - self.clock()).total_seconds()) > 0:
             self.sleep(min(delta, 30))
-        self.p.publish(report)
+        self.p.publish(report, self.clock())
         return "published"
 
     def research_tick(self, now: Optional[datetime] = None) -> Optional[str]:

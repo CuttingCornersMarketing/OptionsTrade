@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from .report import late_text
 from .safety import ReadOnlyHttp
 
 log = logging.getLogger(__name__)
@@ -17,7 +18,7 @@ log = logging.getLogger(__name__)
 def summary_text(report: Dict[str, Any]) -> str:
     h = report["headline"]
     c = h["counts"]
-    head = "INCOMPLETE " if report["status"] != "complete" else ""
+    head = ("INCOMPLETE " if report["status"] != "complete" else "") + ("LATE " if report.get("late_publication") else "")
     top = [r for r in report["rows"] if r["signal"] in ("CALL", "PUT")][:8]
     picks = ", ".join(f"{r['ticker']} {r['signal']} ({max(r['prob_up'], r['prob_down']):.2f})" for r in top) or "none"
     return (f"{head}{report['kind']} report {report['session_date']} — published {report.get('published_et')} / "
@@ -53,7 +54,7 @@ def ntfy_message(report: Dict[str, Any]) -> Tuple[str, str, int, List[str]]:
     title = f"{'TEST ' if report.get('_test') else ''}{'INCOMPLETE ' if incomplete else ''}{kind} {report['session_date']}: {c['CALL']} CALL, {c['PUT']} PUT, {c['NO TRADE']} NO TRADE"
     lines = [f"Published {report.get('published_ct') or ''} ({report.get('published_et') or ''})".strip()]
     if report.get("late_publication"):
-        lines.append("LATE: published after the scheduled time")
+        lines.append(late_text(report))
     if h.get("market_summary"):
         lines.append(f"Market: {h['market_summary']}")
     sigs = [r for r in report["rows"] if r["signal"] in ("CALL", "PUT")]

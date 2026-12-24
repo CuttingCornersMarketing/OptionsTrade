@@ -30,7 +30,7 @@ from .panel import PanelResult, build_panel, screen_and_rank
 from .provenance import QuoteStatus, SourceStatus, utcnow
 from .filings import filing_notes
 from .technical import CANDIDATES, candidate_columns
-from .report import FEATURE_LABELS, times_block, to_csv, to_html, to_json
+from .report import FEATURE_LABELS, publication_times, times_block, to_csv, to_html, to_json
 
 log = logging.getLogger(__name__)
 
@@ -708,12 +708,16 @@ class Pipeline:
         cp = self.db.acquire_job(job, str(session_date))
         if cp.get("done") and cp.get("report_id"):
             return self.db.get_report(cp["report_id"])
+        started = utcnow()
         try:
             report = self.build_report(session_date, "premarket", now)
             self.db.save_report(report)
             self.db.checkpoint_job(job, str(session_date), {"report_id": report["report_id"]})
             if publish:
-                self.publish(report)
+                at = self._publish_moment(now, started)
+                if self.cfg.data_mode == "fixtures":      # simulated clock: the scheduler would have waited until then
+                    at = max(at, datetime.fromisoformat(report["scheduled_publish_at"]))
+                self.publish(report, at)
             self.db.finish_job(job, str(session_date), True)
             return report
         except Exception as e:
@@ -728,7 +732,8 @@ class Pipeline:
             raise RuntimeError("no published premarket report to verify")
         if self.db.publication(str(session_date), "post_open"):
             raise DuplicatePublication(f"post_open report for {session_date} already published")
-        now = now or utcnow()
+        started = utcnow()
+        now = now or started
         sess = session(session_date)
         rep = json.loads(json.dumps(pre))
         rep["report_id"] = f"{session_date}-post_open-{uuid.uuid4().hex[:8]}"
@@ -768,11 +773,19 @@ class Pipeline:
         rep["headline"]["counts"] = {k: sum(1 for x in rep["rows"] if x["signal"] == k) for k in ("CALL", "PUT", "NO TRADE")}
         self.db.save_report(rep)
         if publish:
-            self.publish(rep)
+            self.publish(rep, self._publish_moment(now, started))
         return rep
 
-    def publish(self, report: Dict[str, Any]) -> None:
-        self.db.publish(report["session_date"], report["kind"], report["report_id"], report["status"])
+    def _publish_moment(self, now: Optional[datetime], started: datetime) -> datetime:
+        """The real time. Only a synthetic run on a simulated clock counts on from its simulated start."""
+        t = utcnow()
+        return now + (t - started) if self.cfg.data_mode == "fixtures" and now is not None else t
+
+    def publish(self, report: Dict[str, Any], at: Optional[datetime] = None) -> None:
+        """at: the moment of publication (default: now). The report, files and alerts all state this time."""
+        at = at or utcnow()
+        self.db.publish(report["session_date"], report["kind"], report["report_id"], report["status"], at)
+        report.update(publication_times(report, at))
         out = Path(self.cfg.report_dir) / report["session_date"]
         out.mkdir(parents=True, exist_ok=True)
         stem = f"{report['kind']}"
