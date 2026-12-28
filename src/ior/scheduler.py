@@ -254,7 +254,16 @@ class Runner:
         except Exception:
             return False
 
+    def recover(self) -> int:
+        """At startup: a premarket build still marked as running belongs to a scheduler that has stopped. Were a manual
+        run in fact still building, the one-publication-per-session rule still prevents a second report."""
+        n = self.p.db.release_interrupted("premarket")
+        if n:
+            log.warning("a premarket build was interrupted by a restart; it will run again now")
+        return n
+
     def forever(self, poll_seconds: int = 30) -> None:  # pragma: no cover - long-running loop
+        self.recover()
         while True:
             now = self.clock()
             s = next_session_after(now)

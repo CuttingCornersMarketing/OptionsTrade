@@ -706,13 +706,18 @@ class Pipeline:
             raise DuplicatePublication(f"premarket report for {session_date} already published ({existing['report_id']})")
         job = "premarket"
         cp = self.db.acquire_job(job, str(session_date))
-        if cp.get("done") and cp.get("report_id"):
-            return self.db.get_report(cp["report_id"])
         started = utcnow()
+        # A report that was built but not published before a restart is sent as it was built, never rebuilt with later data.
+        report = self.db.get_report(cp["report_id"]) if cp.get("report_id") else None
+        if report is not None:
+            log.warning("premarket report %s was built before a restart; using it", report["report_id"])
+            if cp.get("done") and not publish:
+                return report
         try:
-            report = self.build_report(session_date, "premarket", now)
-            self.db.save_report(report)
-            self.db.checkpoint_job(job, str(session_date), {"report_id": report["report_id"]})
+            if report is None:
+                report = self.build_report(session_date, "premarket", now)
+                self.db.save_report(report)
+                self.db.checkpoint_job(job, str(session_date), {"report_id": report["report_id"]})
             if publish:
                 at = self._publish_moment(now, started)
                 if self.cfg.data_mode == "fixtures":      # simulated clock: the scheduler would have waited until then

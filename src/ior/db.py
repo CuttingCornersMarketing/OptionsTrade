@@ -100,6 +100,12 @@ class Database:
             )
             return json.loads(row["checkpoint"] or "{}")
 
+    def release_interrupted(self, job_name: str) -> int:
+        """Free a job whose process died while running it, so it can resume at once instead of when its lock expires."""
+        return self.conn.execute(
+            "UPDATE jobs SET status='failed', finished_at=?, error='interrupted: the scheduler stopped while this was running' "
+            "WHERE job_name=? AND status='running'", (utcnow().isoformat(), job_name)).rowcount
+
     def checkpoint_job(self, job_name: str, session_date: str, checkpoint: Dict[str, Any]) -> None:
         self.conn.execute(
             "UPDATE jobs SET checkpoint=? WHERE job_name=? AND session_date=?",
